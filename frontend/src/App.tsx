@@ -1,0 +1,2220 @@
+
+import { useEffect, useState } from "react";
+import Editor from "@monaco-editor/react";
+import { api, setToken } from "./api";
+
+type Sample = {
+  id: string;
+  input: string;
+  expectedOutput: string;
+  marks: string;
+};
+
+type Question = {
+  id: string;
+  title: string;
+  problem_statement: string;
+  input_description: string;
+  output_description: string;
+  time_limit_seconds: number;
+  allowed_languages: string[];
+  sample_cases: Sample[];
+};
+
+type Exam = {
+  id: string;
+  title: string;
+  is_published: boolean;
+};
+
+type AdminTestCaseDraft = {
+  input: string;
+  expectedOutput: string;
+  isHidden: boolean;
+  marks: number;
+};
+
+type StudentExam = {
+  id: string;
+  title: string;
+  durationMinutes: number;
+  status: "Not Started" | "In Progress" | "Submitted" | "Violated" | "Upcoming" | "Closed" | "Expired";
+  deadlineAt: string | null;
+  startsAt: string | null;
+  endsAt: string | null;
+  violationCount: number;
+  createdAt: string | null;
+  startedAt: string | null;
+  submittedAt: string | null;
+  sortAt: string | null;
+};
+
+type VisibleTestResult = {
+  testCaseId: string;
+  passed: boolean;
+  marksAwarded: number;
+  status: string;
+  actualOutput?: string | null;
+  expectedOutput?: string | null;
+};
+
+type ExamResult = {
+  session: {
+    id: string;
+    status: string;
+    submittedAt: string | null;
+    submissionReason: string | null;
+  };
+  summary: {
+    marksAwarded: number;
+    totalMarks: number;
+    percentage: number;
+    passedCount: number;
+    failedCount: number;
+    notAttemptedCount: number;
+  };
+  results: Array<{
+    questionId: string;
+    questionOrder: number;
+    title: string;
+    status: string;
+    marksAwarded: number;
+    totalMarks: number;
+    passedCount: number;
+    failedCount: number;
+    notAttempted: boolean;
+    visibleDetails: VisibleTestResult[];
+    hiddenSummary: { total: number; passed: number; failed: number };
+  }>;
+};
+
+const languages = [
+  ["c", "C"],
+  ["cpp", "C++"],
+  ["java", "Java"],
+  ["python", "Python"],
+  ["javascript", "JavaScript"]
+];
+
+const starter: Record<string, string> = {
+  c: '#include <stdio.h>\nint main(void) {\n    printf("Hello World\\n");\n    return 0;\n}',
+  cpp: '#include <iostream>\nusing namespace std;\nint main() {\n    cout << "Hello World" << endl;\n    return 0;\n}',
+  java: 'public class Main {\n    public static void main(String[] args) {\n        System.out.println("Hello World");\n    }\n}',
+  python: 'print("Hello World")',
+  javascript: 'console.log("Hello World");'
+};
+
+// Convert test-runner responses into readable output for students/admins.
+function formatExecutionResults(results: any): string {
+  if (!Array.isArray(results) || results.length === 0) {
+    return "No test case results were returned.";
+  }
+
+  return results.map((item: any, index: number) => {
+    const lines = [
+      `TEST CASE ${index + 1}`,
+      `Input: ${item?.input ?? "No input"}`,
+      `Expected Output: ${item?.expectedOutput ?? "Not available"}`,
+      `Your Output: ${item?.actualOutput ?? "No output"}`,
+      `Status: ${item?.status ?? "Unknown"}`
+    ];
+
+    if (item?.passed === true) lines.push("Result: Passed");
+    else if (item?.passed === false) lines.push("Result: Failed");
+    if (item?.compileOutput) lines.push(`Compilation Message:\n${item.compileOutput}`);
+    if (item?.stderr) lines.push(`Runtime Error:\n${item.stderr}`);
+
+    return lines.join("\n");
+  }).join("\n\n------------------------------\n\n");
+}
+
+export default function App() {
+  const [loginMode, setLoginMode] = useState<"student" | "admin">("student");
+
+  const [studentName, setStudentName] = useState("");
+  const [course, setCourse] = useState("");
+  const [passingYear, setPassingYear] = useState("");
+  const [section, setSection] = useState("");
+  const [roll, setRoll] = useState("");
+  const [email, setEmail] = useState("");
+  const [otp, setOtp] = useState("");
+  const [otpSent, setOtpSent] = useState(false);
+
+  const [adminEmail, setAdminEmail] = useState("");
+  const [adminPassword, setAdminPassword] = useState("");
+
+  // Restore the base login session after a browser refresh. During an active
+  // examination, `token` may temporarily become an exam-session token, while
+  // `exam_auth_token` always keeps the original student/admin login token.
+  const [role, setRole] = useState<"student" | "admin" | "">(() => {
+    const savedRole = localStorage.getItem("exam_auth_role");
+    return savedRole === "student" || savedRole === "admin" ? savedRole : "";
+  });
+  const [token, setAuthToken] = useState(() =>
+    localStorage.getItem("exam_auth_token") || ""
+  );
+  const [studentToken, setStudentToken] = useState(() =>
+    localStorage.getItem("exam_auth_role") === "student"
+      ? localStorage.getItem("exam_auth_token") || ""
+      : ""
+  );
+  const [resultData, setResultData] = useState<ExamResult | null>(null);
+
+  const [questions, setQuestions] = useState<Question[]>([]);
+  const [index, setIndex] = useState(0);
+  const [language, setLanguage] = useState("c");
+  const [codes, setCodes] = useState<Record<string, string>>({});
+
+  const [deadline, setDeadline] = useState("");
+  const [remaining, setRemaining] = useState(0);
+  const [message, setMessage] = useState("");
+
+  const [examStarted, setExamStarted] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+
+  const [studentExams, setStudentExams] = useState<StudentExam[]>([]);
+  const [activeExamId, setActiveExamId] = useState("");
+  const [activeExamTitle, setActiveExamTitle] = useState("");
+
+  const [adminExams, setAdminExams] = useState<Exam[]>([]);
+  const [adminExamId, setAdminExamId] = useState("");
+  const [reportExamId, setReportExamId] = useState("");
+  const [customInput, setCustomInput] = useState("");
+
+  const [newExamTitle, setNewExamTitle] = useState("");
+  const [newExamDuration, setNewExamDuration] = useState(60);
+  const [newExamDate, setNewExamDate] = useState("");
+  const [newExamStartTime, setNewExamStartTime] = useState("");
+  const [newExamEndTime, setNewExamEndTime] = useState("");
+  const [newExamViolations, setNewExamViolations] = useState(1);
+  const [newExamPublished, setNewExamPublished] = useState(false);
+
+  // Problem statement form shown after an examination is selected/created.
+  const [newQuestionTitle, setNewQuestionTitle] = useState("");
+  const [newQuestionProblem, setNewQuestionProblem] = useState("");
+  const [newQuestionInputDescription, setNewQuestionInputDescription] = useState("");
+  const [newQuestionOutputDescription, setNewQuestionOutputDescription] = useState("");
+  const [newQuestionMarks, setNewQuestionMarks] = useState(10);
+  const [newQuestionTimeLimit, setNewQuestionTimeLimit] = useState(60);
+  const [newQuestionMemoryLimit, setNewQuestionMemoryLimit] = useState(256000);
+  const [newQuestionExecutionLimit, setNewQuestionExecutionLimit] = useState(2);
+  const [newQuestionLanguages, setNewQuestionLanguages] = useState<string[]>([
+    "c", "cpp", "java", "python", "javascript"
+  ]);
+  const [newQuestionTestCases, setNewQuestionTestCases] = useState<AdminTestCaseDraft[]>([
+    { input: "", expectedOutput: "", isHidden: false, marks: 10 }
+  ]);
+
+  const [creatingExam, setCreatingExam] = useState(false);
+  const [creatingQuestion, setCreatingQuestion] = useState(false);
+  const [publishingExam, setPublishingExam] = useState(false);
+  const [downloadingReport, setDownloadingReport] = useState(false);
+
+  const q = questions[index];
+  const codeKey = (questionId: string, languageId: string) => `${questionId}::${languageId}`;
+  const code = q ? (codes[codeKey(q.id, language)] ?? starter[language]) : "";
+
+  function mapDashboardExams(items: any[]): StudentExam[] {
+    return items.map((item: any) => {
+      let status: StudentExam["status"] = "Not Started";
+
+      if (item.status === "In Progress") status = "In Progress";
+      else if (item.status === "Completed") {
+        status = item.submissionReason === "violation_limit"
+          ? "Violated"
+          : "Submitted";
+      } else if (item.status === "Upcoming") status = "Upcoming";
+      else if (item.status === "Closed") status = "Closed";
+      else if (item.status === "Expired") status = "Expired";
+
+      return {
+        id: item.id,
+        title: item.title,
+        durationMinutes: Math.ceil(Number(item.durationSeconds || 0) / 60),
+        status,
+        deadlineAt: item.deadlineAt || null,
+        startsAt: item.startsAt || null,
+        endsAt: item.endsAt || null,
+        violationCount: Number(item.violationCount || 0),
+        createdAt: item.createdAt || null,
+        startedAt: item.startedAt || null,
+        submittedAt: item.submittedAt || null,
+        sortAt: item.submittedAt || item.startedAt || item.createdAt || null
+      };
+    });
+  }
+
+  async function refreshStudentDashboard() {
+    const response = await api.get("/api/student/dashboard");
+    setStudentExams(mapDashboardExams(response.data.exams || []));
+  }
+
+  // Restore the authenticated session and dashboard after a page refresh.
+  // A student is restored with the long-lived student token, not the temporary
+  // exam-session token, so an in-progress exam can be resumed from the dashboard.
+  useEffect(() => {
+    if (!token || !role) return;
+
+    const restoreSession = async () => {
+      try {
+        if (role === "student") {
+          if (!studentToken) {
+            throw { response: { status: 401, data: { error: "Student login session is missing." } } };
+          }
+          setAuthToken(studentToken);
+          setToken(studentToken);
+          await refreshStudentDashboard();
+        } else {
+          setToken(token);
+          const response = await api.get("/api/admin/exams");
+          setAdminExams(response.data.exams || []);
+        }
+      } catch (error: any) {
+        const status = error?.response?.status;
+        if (status === 401 || status === 403) {
+          localStorage.removeItem("exam_auth_role");
+          localStorage.removeItem("exam_auth_token");
+          setToken("");
+          setAuthToken("");
+          setStudentToken("");
+          setRole("");
+          setMessage("Your login session has expired. Please log in again.");
+        } else {
+          setMessage(error?.response?.data?.error || "Could not restore your session. Please check your connection and refresh.");
+        }
+      }
+    };
+
+    void restoreSession();
+    // Run once on initial page load using the session restored from localStorage.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ===================================================
+  // STUDENT OTP
+  // ===================================================
+
+  async function requestOtp() {
+    if (!studentName.trim() || !course || !passingYear || !section || !roll.trim() || !email.trim()) {
+      setMessage("Please complete all student login fields.");
+      return;
+    }
+
+    try {
+      // Only roll number is checked against the Students table.
+      // Name, course, passing year and section are collected as login details.
+      // The entered email address is used to deliver and verify the OTP.
+      await api.post("/api/auth/request-otp", {
+        studentName: studentName.trim(),
+        course,
+        passingYear: Number(passingYear),
+        section,
+        rollNumber: roll.trim(),
+        email: email.trim()
+      });
+
+      setOtpSent(true);
+      setMessage("OTP sent to your email.");
+
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error || "Could not send OTP."
+      );
+    }
+  }
+
+  async function verifyOtp() {
+    try {
+      const response = await api.post(
+        "/api/auth/verify-otp",
+        {
+          rollNumber: roll.trim(),
+          email: email.trim(),
+          otp: otp.trim()
+        }
+      );
+
+      localStorage.setItem("exam_auth_role", "student");
+      localStorage.setItem("exam_auth_token", response.data.token);
+      setAuthToken(response.data.token);
+      setStudentToken(response.data.token);
+      setToken(response.data.token);
+      setRole("student");
+      setResultData(null);
+
+      setActiveExamId("");
+      setActiveExamTitle("");
+      setQuestions([]);
+      setExamStarted(false);
+      setSubmitted(false);
+
+      await refreshStudentDashboard();
+      setMessage("Login successful. Select an examination.");
+
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error || "OTP verification failed."
+      );
+    }
+  }
+
+  // ===================================================
+  // REFRESH STUDENT DASHBOARD
+  // This refreshes the list after an admin republishes.
+  // ===================================================
+
+  useEffect(() => {
+    if (role !== "student" || activeExamId) {
+      return;
+    }
+
+    const refreshExams = async () => {
+      try {
+        await refreshStudentDashboard();
+      } catch {
+        // Keep the dashboard visible if a refresh temporarily fails.
+      }
+    };
+
+    const timer = window.setInterval(
+      () => void refreshExams(),
+      10000
+    );
+
+    return () => window.clearInterval(timer);
+  }, [role, activeExamId, studentToken]);
+
+  // Keep logged-in students inside the examination application when they
+  // press the browser Back or Forward buttons. This guard is removed on logout.
+  useEffect(() => {
+    if (role !== "student" || !token) {
+      return;
+    }
+
+    const keepStudentInApp = () => {
+      window.history.pushState(
+        { studentExamNavigationGuard: true },
+        "",
+        window.location.href
+      );
+    };
+
+    // Add a protected history entry and restore it whenever Back is pressed.
+    keepStudentInApp();
+    window.addEventListener("popstate", keepStudentInApp);
+
+    return () => {
+      window.removeEventListener("popstate", keepStudentInApp);
+    };
+  }, [role, token]);
+
+  // ===================================================
+  // START OR RESUME STUDENT EXAMINATION
+  // ===================================================
+
+  async function startStudentExam(exam: StudentExam) {
+    try {
+      await document.documentElement.requestFullscreen();
+
+      const started = await api.post(
+        `/api/student/exams/${exam.id}/start`,
+        { email: email.trim() }
+      );
+
+      // Replace the student login token with the session token.
+      setAuthToken(started.data.token);
+      setToken(started.data.token);
+
+      setActiveExamId(exam.id);
+      setActiveExamTitle(exam.title);
+      setDeadline(started.data.deadlineAt);
+
+      const questionResponse = await api.get(
+        `/api/exam/${exam.id}/questions`
+      );
+
+      setQuestions(questionResponse.data.questions || []);
+      setIndex(0);
+      setCodes({});
+      setExamStarted(true);
+      setSubmitted(false);
+
+      setMessage("Examination started. Camera monitoring is disabled.");
+
+    } catch (e: any) {
+      setExamStarted(false);
+
+      setMessage(
+        e.response?.data?.error ||
+        "Could not start examination. Please allow fullscreen mode."
+      );
+
+      if (document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => {});
+      }
+    }
+  }
+
+  // ===================================================
+  // LOAD A PREVIOUSLY SUBMITTED RESULT
+  // ===================================================
+
+  async function viewExamResult(exam: StudentExam) {
+    try {
+      if (studentToken) {
+        setAuthToken(studentToken);
+        setToken(studentToken);
+      }
+
+      setMessage("Loading examination result...");
+      const response = await api.get(`/api/results/exams/${exam.id}`);
+      setResultData(response.data as ExamResult);
+      setActiveExamId(exam.id);
+      setActiveExamTitle(exam.title);
+      setExamStarted(false);
+      setSubmitted(true);
+      setMessage("");
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error ||
+        "Could not load examination result."
+      );
+    }
+  }
+
+  async function backToStudentDashboard() {
+    const savedToken = studentToken;
+    if (savedToken) {
+      setAuthToken(savedToken);
+      setToken(savedToken);
+    }
+
+    setResultData(null);
+    setActiveExamId("");
+    setActiveExamTitle("");
+    setSubmitted(false);
+    setExamStarted(false);
+    setQuestions([]);
+    setMessage("");
+
+    try {
+      await refreshStudentDashboard();
+    } catch (e: any) {
+      setMessage(e.response?.data?.error || "Could not refresh dashboard.");
+    }
+  }
+
+  // Download a CSV report of all submitted attempts for the selected exam.
+  async function downloadSubmissionReport(examId = reportExamId || adminExamId) {
+    if (!examId) {
+      setMessage("Select an examination first.");
+      return;
+    }
+
+    setDownloadingReport(true);
+    try {
+      const response = await api.get(
+        `/api/admin/exams/${examId}/submission-report`
+      );
+      const rows = response.data.students || [];
+      if (!rows.length) {
+        setMessage("No submitted student records are available for this examination yet.");
+        return;
+      }
+
+      const columns = [
+        ["Student Name", "student_name"],
+        ["Course", "course"],
+        ["Passing Year", "passing_year"],
+        ["Section", "section"],
+        ["Roll Number", "roll_number"],
+        ["Email ID", "email"],
+        ["Examination", "exam_title"],
+        ["Status", "status"],
+        ["Submission Reason", "submission_reason"],
+        ["Started At", "started_at"],
+        ["Submitted At", "submitted_at"],
+        ["Marks Obtained", "marks_obtained"],
+        ["Total Marks", "total_marks"]
+      ] as const;
+
+      const escapeCsv = (value: unknown) => {
+        const text = value === null || value === undefined ? "" : String(value);
+        return `"${text.replace(/"/g, '""')}"`;
+      };
+      const csv = [
+        columns.map(([heading]) => escapeCsv(heading)).join(","),
+        ...rows.map((row: Record<string, unknown>) =>
+          columns.map(([, key]) => escapeCsv(row[key])).join(",")
+        )
+      ].join("\r\n");
+
+      const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const examTitle = String(rows[0].exam_title || "examination")
+        .replace(/[^a-z0-9-_]+/gi, "_");
+      link.href = url;
+      link.download = `${examTitle}_student_submission_report.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setMessage(`Downloaded report containing ${rows.length} submitted student record(s).`);
+    } catch (e: any) {
+      setMessage(e.response?.data?.error || "Could not download the submission report.");
+    } finally {
+      setDownloadingReport(false);
+    }
+  }
+
+  // Download one combined CSV report covering submitted attempts in every examination.
+  async function downloadBulkSubmissionReport() {
+    setDownloadingReport(true);
+    try {
+      const response = await api.get("/api/admin/submission-report/all");
+      const rows = response.data.students || [];
+      if (!rows.length) {
+        setMessage("No submitted student records are available across examinations yet.");
+        return;
+      }
+
+      const columns = [
+        ["Student Name", "student_name"],
+        ["Course", "course"],
+        ["Passing Year", "passing_year"],
+        ["Section", "section"],
+        ["Roll Number", "roll_number"],
+        ["Email ID", "email"],
+        ["Examination", "exam_title"],
+        ["Status", "status"],
+        ["Submission Reason", "submission_reason"],
+        ["Started At", "started_at"],
+        ["Submitted At", "submitted_at"],
+        ["Marks Obtained", "marks_obtained"],
+        ["Total Marks", "total_marks"]
+      ] as const;
+      const escapeCsv = (value: unknown) => {
+        const text = value === null || value === undefined ? "" : String(value);
+        return `"${text.replace(/"/g, '""')}"`;
+      };
+      const csv = [
+        columns.map(([heading]) => escapeCsv(heading)).join(","),
+        ...rows.map((row: Record<string, unknown>) =>
+          columns.map(([, key]) => escapeCsv(row[key])).join(",")
+        )
+      ].join("\r\n");
+      const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "all_examinations_student_submission_report.csv";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setMessage(`Downloaded combined report containing ${rows.length} submitted student record(s) across all examinations.`);
+    } catch (e: any) {
+      setMessage(e.response?.data?.error || "Could not download the combined submission report.");
+    } finally {
+      setDownloadingReport(false);
+    }
+  }
+
+  // ===================================================
+  // ADMIN LOGIN
+  // ===================================================
+
+  async function adminLogin() {
+    try {
+      const response = await api.post(
+        "/api/admin/login",
+        {
+          email: adminEmail,
+          password: adminPassword
+        }
+      );
+
+      localStorage.setItem("exam_auth_role", "admin");
+      localStorage.setItem("exam_auth_token", response.data.token);
+      setAuthToken(response.data.token);
+      setStudentToken("");
+      setToken(response.data.token);
+      setRole("admin");
+
+      const exams = await api.get("/api/admin/exams");
+
+      setAdminExams(exams.data.exams);
+      setMessage(
+        "Administrator login successful. Select an examination to test."
+      );
+
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error || "Administrator login failed."
+      );
+    }
+  }
+
+  // ===================================================
+  // ADMIN CREATE EXAMINATION
+  // ===================================================
+
+  async function createAdminExam() {
+    if (newExamTitle.trim().length < 3) {
+      setMessage("Examination title must contain at least 3 characters.");
+      return;
+    }
+
+    if (!newExamDate || !newExamStartTime || !newExamEndTime) {
+      setMessage("Please set the examination date, start time and end time.");
+      return;
+    }
+
+    const startsAt = new Date(`${newExamDate}T${newExamStartTime}`);
+    const endsAt = new Date(`${newExamDate}T${newExamEndTime}`);
+    if (Number.isNaN(startsAt.getTime()) || Number.isNaN(endsAt.getTime()) || endsAt <= startsAt) {
+      setMessage("End time must be later than the start time on the selected date.");
+      return;
+    }
+
+    setCreatingExam(true);
+
+    try {
+      const created = await api.post("/api/admin/exams", {
+        title: newExamTitle.trim(),
+        durationMinutes: Number(newExamDuration),
+        maxViolations: Number(newExamViolations),
+        captureIntervalSeconds: 30,
+        startsAt: startsAt.toISOString(),
+        endsAt: endsAt.toISOString(),
+        isPublished: newExamPublished
+      });
+
+      const exams = await api.get("/api/admin/exams");
+
+      setAdminExams(exams.data.exams);
+      setNewExamTitle("");
+      setNewExamDuration(60);
+      setNewExamDate("");
+      setNewExamStartTime("");
+      setNewExamEndTime("");
+      setNewExamViolations(1);
+      setNewExamPublished(false);
+
+      setMessage(
+        created.data.message || "Examination created."
+      );
+
+      await loadAdminExam(created.data.exam.id);
+
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error || "Could not create examination."
+      );
+    } finally {
+      setCreatingExam(false);
+    }
+  }
+
+  // ===================================================
+  // ADMIN CREATE PROBLEM STATEMENT
+  // ===================================================
+
+  async function createAdminQuestion() {
+    if (!adminExamId) {
+      setMessage("Select or create an examination first.");
+      return;
+    }
+
+    if (!newQuestionTitle.trim() || !newQuestionProblem.trim()) {
+      setMessage("Enter both the problem title and problem statement.");
+      return;
+    }
+
+    if (newQuestionLanguages.length === 0) {
+      setMessage("Select at least one programming language.");
+      return;
+    }
+
+    if (newQuestionTestCases.length === 0) {
+      setMessage("Add at least one test case.");
+      return;
+    }
+
+    if (newQuestionTestCases.some(testCase => !testCase.expectedOutput.trim())) {
+      setMessage("Enter expected output for every test case.");
+      return;
+    }
+
+    const totalCaseMarks = newQuestionTestCases.reduce(
+      (total, testCase) => total + Number(testCase.marks || 0),
+      0
+    );
+    if (totalCaseMarks <= 0) {
+      setMessage("The total marks of test cases must be greater than zero.");
+      return;
+    }
+
+    setCreatingQuestion(true);
+    try {
+      const response = await api.post(
+        `/api/admin/exams/${adminExamId}/questions`,
+        {
+          title: newQuestionTitle.trim(),
+          problemStatement: newQuestionProblem.trim(),
+          inputDescription: newQuestionInputDescription,
+          outputDescription: newQuestionOutputDescription,
+          marks: Number(newQuestionMarks),
+          timeLimitSeconds: Number(newQuestionTimeLimit),
+          memoryLimitKb: Number(newQuestionMemoryLimit),
+          executionTimeLimitSeconds: Number(newQuestionExecutionLimit),
+          allowedLanguages: newQuestionLanguages,
+          testCases: newQuestionTestCases.map(testCase => ({
+            input: testCase.input,
+            expectedOutput: testCase.expectedOutput,
+            isHidden: testCase.isHidden,
+            marks: Number(testCase.marks)
+          }))
+        }
+      );
+
+      setNewQuestionTitle("");
+      setNewQuestionProblem("");
+      setNewQuestionInputDescription("");
+      setNewQuestionOutputDescription("");
+      setNewQuestionMarks(10);
+      setNewQuestionTimeLimit(60);
+      setNewQuestionMemoryLimit(256000);
+      setNewQuestionExecutionLimit(2);
+      setNewQuestionLanguages(["c", "cpp", "java", "python", "javascript"]);
+      setNewQuestionTestCases([
+        { input: "", expectedOutput: "", isHidden: false, marks: 10 }
+      ]);
+
+      const refreshed = await api.get(`/api/admin/exams/${adminExamId}/questions`);
+      setQuestions(refreshed.data.questions || []);
+      setIndex(Math.max(0, (refreshed.data.questions || []).length - 1));
+      setCodes({});
+      setMessage(response.data.message || "Problem statement created successfully.");
+    } catch (e: any) {
+      const details = e.response?.data?.details;
+      const detailMessage = details
+        ? Object.values(details).flat().filter(Boolean).join(" ")
+        : "";
+      setMessage(
+        e.response?.data?.error || detailMessage ||
+        "Could not create problem statement. Check the backend terminal."
+      );
+    } finally {
+      setCreatingQuestion(false);
+    }
+  }
+
+  // ===================================================
+  // ADMIN LOAD EXAM
+  // ===================================================
+
+  async function loadAdminExam(id: string) {
+    setAdminExamId(id);
+    setQuestions([]);
+    setIndex(0);
+    setCodes({});
+
+    if (!id) return;
+
+    try {
+      const response = await api.get(
+        `/api/admin/exams/${id}/questions`
+      );
+
+      setQuestions(response.data.questions);
+
+      if (response.data.questions[0]) {
+        await loadAdminDraft(
+          id,
+          response.data.questions[0]
+        );
+      }
+
+      setMessage(
+        `Loaded ${response.data.questions.length} questions. Admin Testing Mode has no timer or camera requirement.`
+      );
+
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error || "Could not load questions."
+      );
+    }
+  }
+
+  // ===================================================
+  // ADMIN PUBLISH / REPUBLISH
+  // ===================================================
+
+  async function publishAdminExam() {
+    if (!adminExamId) return;
+
+    setPublishingExam(true);
+
+    try {
+      const response = await api.post(
+        `/api/admin/exams/${adminExamId}/publish`
+      );
+
+      const exams = await api.get("/api/admin/exams");
+
+      setAdminExams(exams.data.exams);
+
+      setMessage(
+        response.data.message ||
+        "Examination published successfully."
+      );
+
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error || "Could not publish examination."
+      );
+    } finally {
+      setPublishingExam(false);
+    }
+  }
+
+  // ===================================================
+  // ADMIN DRAFTS
+  // ===================================================
+
+  async function loadAdminDraft(
+    examId: string,
+    question: Question
+  ) {
+    try {
+      const response = await api.get(
+        `/api/admin/drafts/${examId}/${question.id}`
+      );
+
+      if (response.data.draft) {
+        setLanguage(response.data.draft.language);
+
+        setCodes(previous => ({
+          ...previous,
+          [codeKey(question.id, response.data.draft.language)]: response.data.draft.source_code
+        }));
+      } else {
+        // Each language has its own code buffer; the editor falls back
+        // to that language's starter template when no code exists yet.
+      }
+    } catch {
+      // Keep the editor usable if no admin draft exists.
+    }
+  }
+
+  // ===================================================
+  // STUDENT VIOLATIONS
+  // ===================================================
+
+  async function reportViolation(type: string) {
+    try {
+      const response = await api.post(
+        "/api/exam/violation",
+        { type }
+      );
+
+      setMessage(
+        `Violation recorded (${response.data.count}).`
+      );
+
+      if (response.data.shouldSubmit) {
+        await submit("violation_limit");
+      }
+    } catch {
+      // Do not crash the examination UI.
+    }
+  }
+
+  // ===================================================
+  // SAVE DRAFT
+  // ===================================================
+
+  async function saveDraft() {
+    if (!q || !token) return;
+
+    try {
+      if (role === "admin") {
+        await api.put("/api/admin/drafts", {
+          examId: adminExamId,
+          questionId: q.id,
+          language,
+          sourceCode: code
+        });
+      } else {
+        await api.put("/api/submissions/draft", {
+          questionId: q.id,
+          language,
+          sourceCode: code
+        });
+      }
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error || "Draft save failed."
+      );
+    }
+  }
+
+  // ===================================================
+  // ADMIN CODE EXECUTION
+  // ===================================================
+
+  async function adminRun(custom = false) {
+    if (!q || !adminExamId) return;
+
+    try {
+      await saveDraft();
+
+      const payload: any = {
+        examId: adminExamId,
+        questionId: q.id,
+        language,
+        sourceCode: code
+      };
+
+      if (custom) {
+        payload.stdin = customInput;
+      }
+
+      const response = await api.post(
+        "/api/admin/code/run-samples",
+        payload
+      );
+
+      setMessage(
+        formatExecutionResults(response.data.results)
+      );
+
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error || "Code execution failed."
+      );
+    }
+  }
+
+  async function adminEvaluate() {
+    if (!q || !adminExamId) return;
+
+    try {
+      const response = await api.post(
+        "/api/admin/code/evaluate",
+        {
+          examId: adminExamId,
+          questionId: q.id,
+          language,
+          sourceCode: code
+        }
+      );
+
+      setMessage(
+        `Manual Evaluation\nMarks Awarded: ${response.data.marksAwarded}/${response.data.totalMarks}\n\n` +
+        formatExecutionResults(response.data.results)
+      );
+
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error || "Manual evaluation failed."
+      );
+    }
+  }
+
+  // ===================================================
+  // STUDENT RUN SAMPLE TEST CASES
+  // ===================================================
+
+  async function runSamples() {
+    if (!q) return;
+
+    try {
+      await saveDraft();
+
+      const response = await api.post(
+        "/api/code/run-samples",
+        {
+          questionId: q.id,
+          language,
+          sourceCode: code
+        }
+      );
+
+      setMessage(
+        formatExecutionResults(response.data.results)
+      );
+
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error || "Run failed."
+      );
+    }
+  }
+
+  // ===================================================
+  // SUBMIT EXAMINATION
+  // ===================================================
+
+  async function submit(reason = "manual") {
+    if (submitted) return;
+
+    setSubmitted(true);
+
+    try {
+      await saveDraft();
+
+      await api.post(
+        "/api/exam/submit",
+        { reason }
+      );
+
+      setStudentExams(previous =>
+        previous.map(exam =>
+          exam.id === activeExamId
+            ? {
+                ...exam,
+                status: reason === "violation_limit"
+                  ? "Violated"
+                  : "Submitted"
+              }
+            : exam
+        )
+      );
+
+      // Submission is complete. Switch from the exam-session token back
+      // to the student login token to retrieve the result securely.
+      if (studentToken) {
+        setAuthToken(studentToken);
+        setToken(studentToken);
+      }
+
+      setExamStarted(false);
+      if (document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => {});
+      }
+
+      const resultResponse = await api.get(
+        `/api/results/exams/${activeExamId}`
+      );
+
+      setResultData(resultResponse.data as ExamResult);
+      setMessage("Examination submitted and evaluated.");
+
+    } catch (e: any) {
+      setMessage(
+        e.response?.data?.error ||
+        "Submission was recorded, but the result could not be loaded. Log in again to view it."
+      );
+
+      // If submission was accepted but result retrieval failed, retain the
+      // student token so the dashboard can be refreshed safely.
+      if (studentToken) {
+        setAuthToken(studentToken);
+        setToken(studentToken);
+      }
+      setExamStarted(false);
+      setActiveExamId("");
+      setActiveExamTitle("");
+      try {
+        await refreshStudentDashboard();
+      } catch {
+        // Keep the login session active; dashboard can be refreshed on retry.
+      }
+    }
+  }
+
+  // ===================================================
+  // TIMER
+  // ===================================================
+
+  useEffect(() => {
+    if (
+      role !== "student" ||
+      !examStarted ||
+      !deadline ||
+      submitted
+    ) {
+      return;
+    }
+
+    const tick = () => {
+      const seconds = Math.max(
+        0,
+        Math.ceil(
+          (new Date(deadline).getTime() - Date.now()) / 1000
+        )
+      );
+
+      setRemaining(seconds);
+
+      if (seconds === 0) {
+        void submit("time_expired");
+      }
+    };
+
+    tick();
+
+    const timer = window.setInterval(tick, 1000);
+
+    return () => window.clearInterval(timer);
+
+  }, [role, examStarted, deadline, submitted]);
+
+  // ===================================================
+  // FULLSCREEN VIOLATION
+  // ===================================================
+
+  useEffect(() => {
+    if (
+      role !== "student" ||
+      !examStarted ||
+      submitted
+    ) {
+      return;
+    }
+
+    const onFullscreenChange = () => {
+      if (!document.fullscreenElement) {
+        void reportViolation("fullscreen_exit");
+      }
+    };
+
+    document.addEventListener(
+      "fullscreenchange",
+      onFullscreenChange
+    );
+
+    return () => {
+      document.removeEventListener(
+        "fullscreenchange",
+        onFullscreenChange
+      );
+    };
+
+  }, [role, examStarted, submitted]);
+
+  // ===================================================
+  // AUTOSAVE
+  // ===================================================
+
+  useEffect(() => {
+    if (
+      role !== "student" ||
+      !examStarted ||
+      submitted
+    ) {
+      return;
+    }
+
+    const autosave = window.setInterval(
+      () => void saveDraft(),
+      15000
+    );
+
+    return () => window.clearInterval(autosave);
+  }, [role, examStarted, submitted, token, index, language, code]);
+
+  const fmt = (seconds: number) =>
+    `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+
+  // ===================================================
+  // LOGOUT
+  // ===================================================
+
+  function logout() {
+    localStorage.removeItem("exam_auth_role");
+    localStorage.removeItem("exam_auth_token");
+    setToken("");
+    setAuthToken("");
+    setStudentToken("");
+    setRole("");
+    setResultData(null);
+
+    setQuestions([]);
+    setStudentExams([]);
+
+    setActiveExamId("");
+    setActiveExamTitle("");
+
+    setExamStarted(false);
+    setSubmitted(false);
+    setDeadline("");
+
+    setMessage("");
+    setOtp("");
+    setOtpSent(false);
+  }
+
+  // ===================================================
+  // LOGIN SCREEN
+  // ===================================================
+
+  if (!token) {
+    return (
+      <main className="login">
+        <section className="panel">
+          <h1>Online Coding Examination</h1>
+
+          <div className="toolbar">
+            <button
+              className={loginMode === "student" ? "" : "secondary"}
+              onClick={() => {
+                setLoginMode("student");
+                setMessage("");
+              }}
+            >
+              Student Login
+            </button>
+
+            <button
+              className={loginMode === "admin" ? "" : "secondary"}
+              onClick={() => {
+                setLoginMode("admin");
+                setMessage("");
+              }}
+            >
+              Admin Testing
+            </button>
+          </div>
+
+          {loginMode === "student" ? (
+            <>
+              <p>Student examination login</p>
+
+              <label>Name</label>
+              <input
+                value={studentName}
+                onChange={event => setStudentName(event.target.value)}
+                placeholder="Enter your full name"
+                autoComplete="name"
+              />
+
+              <label>Course</label>
+              <select value={course} onChange={event => setCourse(event.target.value)}>
+                <option value="">Select course</option>
+                <option value="BCA">BCA</option>
+                <option value="MCA">MCA</option>
+                <option value="BTECH CSE">BTECH CSE</option>
+                <option value="BTECH AIML">BTECH AIML</option>
+                <option value="POLY CS">POLY CS</option>
+              </select>
+
+              <label>Passing Year</label>
+              <select value={passingYear} onChange={event => setPassingYear(event.target.value)}>
+                <option value="">Select passing year</option>
+                {Array.from({ length: 14 }, (_, index) => 2027 + index).map(year => (
+                  <option key={year} value={String(year)}>{year}</option>
+                ))}
+              </select>
+
+              <label>Section</label>
+              <select value={section} onChange={event => setSection(event.target.value)}>
+                <option value="">Select section</option>
+                <option value="A">A</option>
+                <option value="B">B</option>
+                <option value="C">C</option>
+                <option value="None">None</option>
+              </select>
+
+              <label>Roll Number</label>
+              <input
+                value={roll}
+                onChange={event => setRoll(event.target.value)}
+                placeholder="Enter roll number"
+              />
+
+              <label>Email ID</label>
+              <input
+                value={email}
+                onChange={event => setEmail(event.target.value)}
+                placeholder="Any valid email address"
+                type="email"
+              />
+
+              {!otpSent ? (
+                <button onClick={() => void requestOtp()}>
+                  Send OTP
+                </button>
+              ) : (
+                <>
+                  <label>6-digit OTP</label>
+                  <input
+                    value={otp}
+                    onChange={event => setOtp(event.target.value)}
+                    maxLength={6}
+                  />
+
+                  <button onClick={() => void verifyOtp()}>
+                    Verify OTP
+                  </button>
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              <p>
+                Administrator access only. Use the admin account configured by your system administrator.
+              </p>
+
+              <label>Admin Email</label>
+              <input
+                type="email"
+                value={adminEmail}
+                onChange={event => setAdminEmail(event.target.value)}
+                placeholder="Administrator email"
+              />
+
+              <label>Password</label>
+              <input
+                type="password"
+                value={adminPassword}
+                onChange={event => setAdminPassword(event.target.value)}
+                placeholder="Admin password"
+              />
+
+              <button onClick={() => void adminLogin()}>
+                Login to Admin Testing Mode
+              </button>
+            </>
+          )}
+
+          {message && (
+            <p className="notice">{message}</p>
+          )}
+        </section>
+      </main>
+    );
+  }
+
+  function renderStudentExamCard(exam: StudentExam) {
+    return (
+      <div className="panel" key={exam.id} style={{ marginBottom: 12 }}>
+        <h3>{exam.title}</h3>
+        <p><strong>Exam Date:</strong> {exam.startsAt ? new Date(exam.startsAt).toLocaleDateString() : "Not set"}</p>
+        <p><strong>Start Time:</strong> {exam.startsAt ? new Date(exam.startsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Not set"}</p>
+        <p><strong>End Time:</strong> {exam.endsAt ? new Date(exam.endsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Not set"}</p>
+        <p>Status: <strong>{exam.status}</strong></p>
+        <p>Violations: {exam.violationCount}</p>
+        <p>
+          <strong>{exam.status === "Submitted" || exam.status === "Violated" ? "Submitted on:" : exam.startedAt ? "Started on:" : "Added on:"}</strong>{" "}
+          {exam.sortAt ? new Date(exam.sortAt).toLocaleString() : "Time not available"}
+        </p>
+        {exam.status === "Not Started" || exam.status === "In Progress" ? (
+          <button
+            className="student-start-exam-button"
+            onClick={() => void startStudentExam(exam)}
+            style={{ backgroundColor: "#16a34a", color: "#ffffff", border: "1px solid #15803d", borderRadius: 8, padding: "10px 18px", fontWeight: 600, cursor: "pointer" }}
+          >
+            {exam.status === "In Progress" ? "Resume Examination" : "Start Examination"}
+          </button>
+        ) : exam.status === "Submitted" || exam.status === "Violated" ? (
+          <button
+            className="student-view-result-button"
+            onClick={() => void viewExamResult(exam)}
+            style={{ backgroundColor: "#2563eb", color: "#ffffff", border: "1px solid #1d4ed8", borderRadius: 8, padding: "10px 18px", fontWeight: 600, cursor: "pointer" }}
+          >
+            View Result
+          </button>
+        ) : (
+          <button disabled>
+            {exam.status === "Upcoming" ? "Not Started Yet" : exam.status === "Expired" ? "Time Expired" : "Examination Closed"}
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  // ===================================================
+  // STUDENT DASHBOARD
+  // ===================================================
+
+  if (role === "student" && !activeExamId) {
+    return (
+      <main className="app">
+        <style>{`
+          .student-start-exam-button,
+          .student-start-exam-button:hover,
+          .student-start-exam-button:focus,
+          .student-start-exam-button:active {
+            background: #16a34a !important;
+            background-color: #16a34a !important;
+            border: 1px solid #15803d !important;
+            color: #ffffff !important;
+          }
+          .student-view-result-button,
+          .student-view-result-button:hover,
+          .student-view-result-button:focus,
+          .student-view-result-button:active {
+            background: #2563eb !important;
+            background-color: #2563eb !important;
+            border: 1px solid #1d4ed8 !important;
+            color: #ffffff !important;
+          }
+        `}</style>
+        <header>
+          <strong>Student Examination Dashboard</strong>
+          <span>Camera disabled</span>
+          <button
+            className="secondary"
+            onClick={logout}
+          >
+            Logout
+          </button>
+        </header>
+
+        <section className="panel" style={{ margin: 12 }}>
+          {studentExams.length === 0 ? (
+            <p>No published examinations are available.</p>
+          ) : (
+            <>
+              {([
+                { title: "Start / Resume Examination", statuses: ["Not Started", "In Progress", "Upcoming", "Closed", "Expired"] },
+                { title: "Submitted Examinations", statuses: ["Submitted"] },
+                { title: "Violated Examinations", statuses: ["Violated"] }
+              ] as const).map(section => {
+                const sectionExams = studentExams
+                  .filter(exam => (section.statuses as readonly string[]).includes(exam.status))
+                  .sort((a, b) => {
+                    const aTime = a.sortAt ? new Date(a.sortAt).getTime() : 0;
+                    const bTime = b.sortAt ? new Date(b.sortAt).getTime() : 0;
+                    return bTime - aTime;
+                  });
+
+                return (
+                  <section key={section.title} style={{ marginTop: 22 }}>
+                    <h2>{section.title} ({sectionExams.length})</h2>
+                    {sectionExams.length === 0 ? (
+                      <p>No examinations in this section.</p>
+                    ) : sectionExams.map(renderStudentExamCard)}
+                  </section>
+                );
+              })}
+            </>
+          )}
+
+          {message && (
+            <p className="notice">{message}</p>
+          )}
+        </section>
+      </main>
+    );
+  }
+
+  // ===================================================
+  // STUDENT RESULT SCREEN
+  // ===================================================
+
+  if (role === "student" && resultData) {
+    const summary = resultData.summary;
+
+    return (
+      <main className="app">
+        <header>
+          <strong>Examination Result — {activeExamTitle}</strong>
+          <button className="secondary" onClick={() => void backToStudentDashboard()}>
+            Back to Dashboard
+          </button>
+          <button className="secondary" onClick={logout}>Logout</button>
+        </header>
+
+        <section className="panel" style={{ margin: 12 }}>
+          <h2>Result Summary</h2>
+          <div className="toolbar" style={{ flexWrap: "wrap", gap: 18 }}>
+            <p><strong>Marks:</strong> {summary.marksAwarded} / {summary.totalMarks}</p>
+            <p><strong>Percentage:</strong> {Number(summary.percentage || 0).toFixed(2)}%</p>
+            <p><strong>Passed test cases:</strong> {summary.passedCount}</p>
+            <p><strong>Failed test cases:</strong> {summary.failedCount}</p>
+            <p><strong>Not attempted questions:</strong> {summary.notAttemptedCount}</p>
+          </div>
+          <p><strong>Submission status:</strong> {resultData.session.status}</p>
+          {resultData.session.submittedAt && (
+            <p><strong>Submitted on:</strong> {new Date(resultData.session.submittedAt).toLocaleString()}</p>
+          )}
+        </section>
+
+        <section className="panel" style={{ margin: 12 }}>
+          <h2>Question-wise Result</h2>
+          {resultData.results.map((item, itemIndex) => (
+            <div className="panel" key={item.questionId} style={{ marginBottom: 14 }}>
+              <h3>Q{item.questionOrder || itemIndex + 1}. {item.title}</h3>
+              <p><strong>Status:</strong> {item.status}</p>
+              <p><strong>Marks:</strong> {item.marksAwarded} / {item.totalMarks}</p>
+              <p><strong>Visible test cases:</strong> {item.visibleDetails.filter(testCase => testCase.passed).length} passed, {item.visibleDetails.filter(testCase => !testCase.passed).length} failed</p>
+              <p><strong>Hidden test cases:</strong> {item.hiddenSummary.passed} passed, {item.hiddenSummary.failed} failed, {item.hiddenSummary.total} total</p>
+
+              {item.visibleDetails.length > 0 && (
+                <>
+                  <h4>Visible Test Case Details</h4>
+                  {item.visibleDetails.map((testCase, testIndex) => (
+                    <div className="sample" key={testCase.testCaseId || testIndex}>
+                      <strong>Test Case {testIndex + 1}: {testCase.passed ? "Passed" : "Failed"}</strong>
+                      <p>Marks awarded: {testCase.marksAwarded}</p>
+                      <p>Status: {testCase.status}</p>
+                      {testCase.expectedOutput !== undefined && (
+                        <>
+                          <p><strong>Expected Output</strong></p>
+                          <pre>{testCase.expectedOutput ?? ""}</pre>
+                          <p><strong>Your Output</strong></p>
+                          <pre>{testCase.actualOutput ?? ""}</pre>
+                        </>
+                      )}
+                    </div>
+                  ))}
+                </>
+              )}
+              {item.notAttempted && <p>This question was not attempted.</p>}
+            </div>
+          ))}
+        </section>
+        {message && <p className="notice">{message}</p>}
+      </main>
+    );
+  }
+
+  // ===================================================
+  // ADMIN DASHBOARD
+  // ===================================================
+
+  if (role === "admin") {
+    return (
+      <main className="app">
+        <header>
+          <strong>Admin Testing Mode</strong>
+          <span>No timer</span>
+          <span>Camera not required</span>
+
+          <button
+            className="secondary"
+            onClick={logout}
+          >
+            Logout
+          </button>
+        </header>
+
+        <section className="panel" style={{ margin: 12 }}>
+          <h2>Create Examination</h2>
+
+          <label>Examination Title</label>
+          <input
+            value={newExamTitle}
+            onChange={event => setNewExamTitle(event.target.value)}
+            placeholder="Enter examination title"
+            style={{
+              display: "block",
+              width: "100%",
+              maxWidth: 500,
+              padding: 10,
+              margin: "6px 0 12px"
+            }}
+          />
+
+          <div
+            className="toolbar"
+            style={{ flexWrap: "wrap", gap: 12 }}
+          >
+            <label>
+              Duration (minutes)
+              <input
+                type="number"
+                min={1}
+                max={600}
+                value={newExamDuration}
+                onChange={event =>
+                  setNewExamDuration(Number(event.target.value))
+                }
+                style={{
+                  display: "block",
+                  padding: 8,
+                  width: 130
+                }}
+              />
+            </label>
+
+            <label>
+              Maximum violations
+              <input
+                type="number"
+                min={0}
+                max={20}
+                value={newExamViolations}
+                onChange={event =>
+                  setNewExamViolations(Number(event.target.value))
+                }
+                style={{
+                  display: "block",
+                  padding: 8,
+                  width: 130
+                }}
+              />
+            </label>
+          </div>
+
+          <div className="toolbar" style={{ flexWrap: "wrap", gap: 12, marginTop: 14 }}>
+            <label>
+              Examination Date *
+              <input
+                type="date"
+                required
+                value={newExamDate}
+                onChange={event => setNewExamDate(event.target.value)}
+                style={{ display: "block", padding: 8, marginTop: 6 }}
+              />
+            </label>
+            <label>
+              Start Time *
+              <input
+                type="time"
+                required
+                value={newExamStartTime}
+                onChange={event => setNewExamStartTime(event.target.value)}
+                style={{ display: "block", padding: 8, marginTop: 6 }}
+              />
+            </label>
+            <label>
+              End Time *
+              <input
+                type="time"
+                required
+                value={newExamEndTime}
+                onChange={event => setNewExamEndTime(event.target.value)}
+                style={{ display: "block", padding: 8, marginTop: 6 }}
+              />
+            </label>
+          </div>
+
+          <label style={{ display: "block", margin: "12px 0" }}>
+            <input
+              type="checkbox"
+              checked={newExamPublished}
+              onChange={event =>
+                setNewExamPublished(event.target.checked)
+              }
+            />
+            {" "}Publish immediately
+          </label>
+
+          <button
+            disabled={creatingExam}
+            onClick={() => void createAdminExam()}
+          >
+            {creatingExam ? "Creating..." : "Create Examination"}
+          </button>
+
+        </section>
+
+        <section className="panel" style={{ margin: 12 }}>
+          <h2>Student Submission Reports</h2>
+          <p>
+            Select an examination and download the student submission report,
+            including student details, submission status, timestamps and marks.
+          </p>
+          <div className="toolbar" style={{ flexWrap: "wrap", gap: 10 }}>
+            <select
+              aria-label="Select examination for student submission report"
+              value={reportExamId}
+              onChange={event => setReportExamId(event.target.value)}
+              style={{ padding: 10, minWidth: 260 }}
+            >
+              <option value="">Select examination for report</option>
+              {adminExams.map(exam => (
+                <option value={exam.id} key={`report-${exam.id}`}>
+                  {exam.title}{exam.is_published ? " (Published)" : " (Draft)"}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={!reportExamId || downloadingReport}
+              onClick={() => void downloadSubmissionReport(reportExamId)}
+              style={{
+                background: "#2563eb",
+                color: "#ffffff",
+                border: "1px solid #2563eb",
+                padding: "10px 16px",
+                borderRadius: 8,
+                fontWeight: 600,
+                cursor: !reportExamId || downloadingReport ? "not-allowed" : "pointer"
+              }}
+            >
+              {downloadingReport ? "Generating Report..." : "Generate Student Submission Report"}
+            </button>
+            <button
+              type="button"
+              disabled={downloadingReport}
+              onClick={() => void downloadBulkSubmissionReport()}
+              style={{
+                background: "#15803d",
+                color: "#ffffff",
+                border: "1px solid #15803d",
+                padding: "10px 16px",
+                borderRadius: 8,
+                fontWeight: 600,
+                cursor: downloadingReport ? "not-allowed" : "pointer"
+              }}
+            >
+              {downloadingReport ? "Generating Report..." : "Generate Bulk Report (All Examinations)"}
+            </button>
+          </div>
+        </section>
+
+        <section className="panel" style={{ margin: 12 }}>
+          <hr style={{ margin: "18px 0" }} />
+
+          <h2>Administrator Code Testing</h2>
+
+          <label>Select Examination</label>
+
+          <div
+            className="toolbar"
+            style={{ flexWrap: "wrap", gap: 10 }}
+          >
+            <select
+              value={adminExamId}
+              onChange={event =>
+                void loadAdminExam(event.target.value)
+              }
+              style={{ padding: 10, minWidth: 260 }}
+            >
+              <option value="">Select examination</option>
+
+              {adminExams.map(exam => (
+                <option value={exam.id} key={exam.id}>
+                  {exam.title}
+                  {exam.is_published ? " (Published)" : " (Draft)"}
+                </option>
+              ))}
+            </select>
+
+            <button
+              disabled={!adminExamId || publishingExam}
+              onClick={() => void publishAdminExam()}
+            >
+              {publishingExam
+                ? "Publishing..."
+                : adminExams.find(exam => exam.id === adminExamId)?.is_published
+                  ? "Republish Examination"
+                  : "Publish Examination"}
+            </button>
+          </div>
+
+          <p>
+            Test code without a timer, webcam, fullscreen, violations or automatic submission. Admin drafts are stored separately from student submissions.
+          </p>
+
+          {message && (
+            <p className="notice">{message}</p>
+          )}
+        </section>
+
+        {adminExamId && (
+          <section className="panel" style={{ margin: 12 }}>
+            <h2>Create Problem Statement</h2>
+            <p>
+              Add a coding question to the selected examination. At least one test case is required.
+              Mark test cases as hidden when they should be used only for final evaluation.
+            </p>
+
+            <label>Problem Title</label>
+            <input
+              value={newQuestionTitle}
+              onChange={event => setNewQuestionTitle(event.target.value)}
+              placeholder="e.g. Sum of Two Numbers"
+              style={{ display: "block", width: "100%", padding: 10, margin: "6px 0 12px" }}
+            />
+
+            <label>Problem Statement</label>
+            <textarea
+              rows={6}
+              value={newQuestionProblem}
+              onChange={event => setNewQuestionProblem(event.target.value)}
+              placeholder="Describe the problem clearly..."
+              style={{ display: "block", width: "100%", padding: 10, margin: "6px 0 12px" }}
+            />
+
+            <div className="toolbar" style={{ flexWrap: "wrap", gap: 12 }}>
+              <label style={{ flex: "1 1 280px" }}>
+                Input Description
+                <textarea
+                  rows={3}
+                  value={newQuestionInputDescription}
+                  onChange={event => setNewQuestionInputDescription(event.target.value)}
+                  placeholder="Describe the input format"
+                  style={{ display: "block", width: "100%", padding: 8, marginTop: 6 }}
+                />
+              </label>
+              <label style={{ flex: "1 1 280px" }}>
+                Output Description
+                <textarea
+                  rows={3}
+                  value={newQuestionOutputDescription}
+                  onChange={event => setNewQuestionOutputDescription(event.target.value)}
+                  placeholder="Describe the expected output format"
+                  style={{ display: "block", width: "100%", padding: 8, marginTop: 6 }}
+                />
+              </label>
+            </div>
+
+            <div className="toolbar" style={{ flexWrap: "wrap", gap: 12, marginTop: 12 }}>
+              <label>
+                Question Marks
+                <input type="number" min={1} value={newQuestionMarks}
+                  onChange={event => setNewQuestionMarks(Number(event.target.value))}
+                  style={{ display: "block", width: 120, padding: 8 }} />
+              </label>
+              <label>
+                Time Limit (seconds)
+                <input type="number" min={1} max={3600} value={newQuestionTimeLimit}
+                  onChange={event => setNewQuestionTimeLimit(Number(event.target.value))}
+                  style={{ display: "block", width: 140, padding: 8 }} />
+              </label>
+              <label>
+                Memory Limit (KB)
+                <input type="number" min={1024} max={1048576} value={newQuestionMemoryLimit}
+                  onChange={event => setNewQuestionMemoryLimit(Number(event.target.value))}
+                  style={{ display: "block", width: 140, padding: 8 }} />
+              </label>
+              <label>
+                Execution Limit (seconds)
+                <input type="number" min={1} max={30} step="0.5" value={newQuestionExecutionLimit}
+                  onChange={event => setNewQuestionExecutionLimit(Number(event.target.value))}
+                  style={{ display: "block", width: 150, padding: 8 }} />
+              </label>
+            </div>
+
+            <h3>Allowed Programming Languages</h3>
+            <div className="toolbar" style={{ flexWrap: "wrap", gap: 14 }}>
+              {languages.map(([value, label]) => (
+                <label key={value} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <input
+                    type="checkbox"
+                    checked={newQuestionLanguages.includes(value)}
+                    onChange={event => setNewQuestionLanguages(previous =>
+                      event.target.checked
+                        ? [...previous, value]
+                        : previous.filter(item => item !== value)
+                    )}
+                  />
+                  {label}
+                </label>
+              ))}
+            </div>
+
+            <h3>Test Cases</h3>
+            {newQuestionTestCases.map((testCase, testIndex) => (
+              <div className="sample" key={testIndex} style={{ marginBottom: 12 }}>
+                <div className="toolbar" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                  <strong>Test Case {testIndex + 1}</strong>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={newQuestionTestCases.length === 1}
+                    onClick={() => setNewQuestionTestCases(previous => previous.filter((_, i) => i !== testIndex))}
+                  >
+                    Remove
+                  </button>
+                </div>
+                <div className="toolbar" style={{ flexWrap: "wrap", gap: 12 }}>
+                  <label style={{ flex: "1 1 280px" }}>
+                    Input
+                    <textarea rows={3} value={testCase.input}
+                      onChange={event => setNewQuestionTestCases(previous => previous.map((item, i) => i === testIndex ? { ...item, input: event.target.value } : item))}
+                      placeholder="Enter test input" style={{ display: "block", width: "100%", padding: 8 }} />
+                  </label>
+                  <label style={{ flex: "1 1 280px" }}>
+                    Expected Output
+                    <textarea rows={3} value={testCase.expectedOutput}
+                      onChange={event => setNewQuestionTestCases(previous => previous.map((item, i) => i === testIndex ? { ...item, expectedOutput: event.target.value } : item))}
+                      placeholder="Enter exact expected output" style={{ display: "block", width: "100%", padding: 8 }} />
+                  </label>
+                </div>
+                <div className="toolbar" style={{ gap: 16, marginTop: 8, alignItems: "center" }}>
+                  <label>
+                    Marks
+                    <input type="number" min={0} step="0.5" value={testCase.marks}
+                      onChange={event => setNewQuestionTestCases(previous => previous.map((item, i) => i === testIndex ? { ...item, marks: Number(event.target.value) } : item))}
+                      style={{ display: "block", width: 100, padding: 8 }} />
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 18 }}>
+                    <input type="checkbox" checked={testCase.isHidden}
+                      onChange={event => setNewQuestionTestCases(previous => previous.map((item, i) => i === testIndex ? { ...item, isHidden: event.target.checked } : item))} />
+                    Hidden test case
+                  </label>
+                </div>
+              </div>
+            ))}
+
+            <div className="toolbar" style={{ flexWrap: "wrap", gap: 10 }}>
+              <button type="button" className="secondary"
+                disabled={newQuestionTestCases.length >= 100}
+                onClick={() => setNewQuestionTestCases(previous => [...previous, { input: "", expectedOutput: "", isHidden: false, marks: 0 }])}>
+                Add Test Case
+              </button>
+              <button type="button" disabled={creatingQuestion} onClick={() => void createAdminQuestion()}>
+                {creatingQuestion ? "Saving Problem..." : "Save Problem Statement"}
+              </button>
+            </div>
+          </section>
+        )}
+
+        {questions.length > 0 ? (
+          <div className="workspace">
+            <aside>
+              <h3>Questions</h3>
+
+              {questions.map((question, questionIndex) => (
+                <button
+                  className={
+                    questionIndex === index
+                      ? "selected"
+                      : "secondary"
+                  }
+                  key={question.id}
+                  onClick={() => {
+                    void saveDraft();
+                    setIndex(questionIndex);
+                    void loadAdminDraft(adminExamId, question);
+                  }}
+                >
+                  {questionIndex + 1}. {question.title}
+                </button>
+              ))}
+            </aside>
+
+            <section className="question">
+              <h2>{q?.title}</h2>
+              <p>{q?.problem_statement}</p>
+
+              <h4>Input</h4>
+              <p>{q?.input_description}</p>
+
+              <h4>Output</h4>
+              <p>{q?.output_description}</p>
+
+              <h4>Sample test cases</h4>
+
+              {q?.sample_cases.map((sample, sampleIndex) => (
+                <div className="sample" key={sample.id}>
+                  <b>Sample {sampleIndex + 1}</b>
+                  <pre>{sample.input}</pre>
+                  <pre>{sample.expectedOutput}</pre>
+                </div>
+              ))}
+            </section>
+
+            <section className="editor">
+              <div className="toolbar">
+                <select
+                  value={language}
+                  onChange={event => {
+                    // Code is stored independently for each question/language.
+                    setLanguage(event.target.value);
+                  }}
+                >
+                  {languages.map(([value, label]) => (
+                    <option value={value} key={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+
+                <button onClick={() => void saveDraft()}>
+                  Save Draft
+                </button>
+
+                <button onClick={() => void adminRun(false)}>
+                  Run Samples
+                </button>
+
+                <button onClick={() => void adminEvaluate()}>
+                  Evaluate Manually
+                </button>
+              </div>
+
+              <Editor
+                height="48vh"
+                theme="vs-dark"
+                language={
+                  language === "cpp"
+                    ? "cpp"
+                    : language === "javascript"
+                      ? "javascript"
+                      : language
+                }
+                value={code}
+                onChange={value =>
+                  q && setCodes(previous => ({
+                    ...previous,
+                    [codeKey(q.id, language)]: value || ""
+                  }))
+                }
+                options={{
+                  fontSize: 14,
+                  minimap: { enabled: false },
+                  automaticLayout: true
+                }}
+              />
+
+              <label>Custom Input</label>
+
+              <textarea
+                rows={4}
+                value={customInput}
+                onChange={event => setCustomInput(event.target.value)}
+                placeholder="Enter custom input here"
+                style={{
+                  width: "100%",
+                  padding: 10,
+                  marginTop: 6
+                }}
+              />
+
+              <button
+                style={{ marginTop: 8 }}
+                onClick={() => void adminRun(true)}
+              >
+                Run with Custom Input
+              </button>
+
+              <div className="output">
+                <b>Output / evaluation</b>
+                <pre>{message || "Run your code to see output."}</pre>
+              </div>
+            </section>
+          </div>
+        ) : (
+          <p style={{ padding: 20 }}>
+            Select an examination to load its questions.
+          </p>
+        )}
+      </main>
+    );
+  }
+
+  // ===================================================
+  // STUDENT EXAMINATION WORKSPACE
+  // ===================================================
+
+  return (
+    <main className="app">
+      <header>
+        <strong>
+          {activeExamTitle || "Online Coding Examination"}
+        </strong>
+
+        <span>Time remaining: {fmt(remaining)}</span>
+        <span>Camera disabled</span>
+      </header>
+
+      {!examStarted ? (
+        <section className="panel setup">
+          <h2>Loading examination</h2>
+          <p>{message || "Preparing your examination..."}</p>
+        </section>
+      ) : (
+        <div className="workspace">
+          <aside>
+            <h3>Questions</h3>
+
+            {questions.map((question, questionIndex) => (
+              <button
+                className={
+                  questionIndex === index
+                    ? "selected"
+                    : "secondary"
+                }
+                key={question.id}
+                onClick={() => {
+                  void saveDraft();
+                  setIndex(questionIndex);
+                }}
+              >
+                {questionIndex + 1}. {question.title}
+              </button>
+            ))}
+          </aside>
+
+          <section className="question">
+            <h2>{q?.title}</h2>
+            <p>{q?.problem_statement}</p>
+
+            <h4>Input</h4>
+            <p>{q?.input_description}</p>
+
+            <h4>Output</h4>
+            <p>{q?.output_description}</p>
+
+            <h4>Sample test cases</h4>
+
+            {q?.sample_cases.map((sample, sampleIndex) => (
+              <div className="sample" key={sample.id}>
+                <b>Sample {sampleIndex + 1}</b>
+                <pre>{sample.input}</pre>
+                <pre>{sample.expectedOutput}</pre>
+              </div>
+            ))}
+          </section>
+
+          <section className="editor">
+            <div className="toolbar">
+              <select
+                value={language}
+                onChange={event => {
+                  // Code is stored independently for each question/language.
+                  setLanguage(event.target.value);
+                }}
+              >
+                {languages.map(([value, label]) => (
+                  <option value={value} key={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+
+              <button onClick={() => void runSamples()}>
+                Run samples
+              </button>
+
+              <button onClick={() => void submit("manual")}>
+                Submit exam
+              </button>
+            </div>
+
+            <Editor
+              height="62vh"
+              theme="vs-dark"
+              language={
+                language === "cpp"
+                  ? "cpp"
+                  : language === "javascript"
+                    ? "javascript"
+                    : language
+              }
+              value={code}
+              onChange={value =>
+                q && setCodes(previous => ({
+                  ...previous,
+                  [codeKey(q.id, language)]: value || ""
+                }))
+              }
+              options={{
+                fontSize: 14,
+                minimap: { enabled: false },
+                automaticLayout: true
+              }}
+            />
+
+            <div className="output">
+              <b>Output / status</b>
+              <pre>
+                {message || "Run your code to see sample results."}
+              </pre>
+            </div>
+          </section>
+        </div>
+      )}
+    </main>
+  );
+}
