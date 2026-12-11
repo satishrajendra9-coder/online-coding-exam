@@ -24,7 +24,8 @@ dotenv.config();
 
 const app = express();
 
-app.use(helmetModule());
+const createHelmetMiddleware = helmetModule as unknown as () => import("express").RequestHandler;
+app.use(createHelmetMiddleware());
 app.use(cors({
   origin: process.env.FRONTEND_ORIGIN || "http://localhost:5173"
 }));
