@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Editor from "@monaco-editor/react";
 import { api, setToken } from "./api";
 
@@ -178,6 +178,12 @@ export default function App() {
 
   const [examStarted, setExamStarted] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraCaptureIntervalSeconds, setCameraCaptureIntervalSeconds] = useState(30);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const cameraCaptureTimerRef = useRef<number | null>(null);
+  const cameraCaptureBusyRef = useRef(false);
 
   const [studentExams, setStudentExams] = useState<StudentExam[]>([]);
   const [activeExamId, setActiveExamId] = useState("");
@@ -468,21 +474,48 @@ export default function App() {
   // ===================================================
 
   async function startStudentExam(exam: StudentExam) {
+    let requestedStream: MediaStream | null = null;
+
     try {
+      const consent = window.confirm(
+        `Camera proctoring is required for "${exam.title}". Your camera will remain active during the examination, and still images will be saved in the examination database at the scheduled capture interval. Audio is not recorded. Continue?`
+      );
+      if (!consent) return;
+
+      // Fullscreen must be requested directly from the student's click.
       await document.documentElement.requestFullscreen();
+
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error("This browser does not support camera access. Use an updated browser over HTTPS.");
+      }
+
+      requestedStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "user",
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 10, max: 15 }
+        },
+        audio: false
+      });
+      cameraStreamRef.current = requestedStream;
+      setCameraReady(true);
 
       const started = await api.post(
         `/api/student/exams/${exam.id}/start`,
         { email: email.trim() }
       );
 
-      // Replace the student login token with the session token.
+      // Replace the student login token with the exam-session token.
       setAuthToken(started.data.token);
       setToken(started.data.token);
 
       setActiveExamId(exam.id);
       setActiveExamTitle(exam.title);
       setDeadline(started.data.deadlineAt);
+      setCameraCaptureIntervalSeconds(
+        Math.max(10, Number(started.data.captureIntervalSeconds || 30))
+      );
 
       const questionResponse = await api.get(
         `/api/exam/${exam.id}/questions`
@@ -491,17 +524,19 @@ export default function App() {
       setQuestions(questionResponse.data.questions || []);
       setIndex(0);
       setCodes({});
-      setExamStarted(true);
       setSubmitted(false);
-
-      setMessage("Examination started. Camera monitoring is disabled.");
+      setExamStarted(true);
+      setMessage(`Examination started. Camera proctoring is active; snapshots are saved every ${Math.max(10, Number(started.data.captureIntervalSeconds || 30))} seconds.`);
 
     } catch (e: any) {
+      requestedStream?.getTracks().forEach(track => track.stop());
+      cameraStreamRef.current = null;
+      setCameraReady(false);
       setExamStarted(false);
 
       setMessage(
-        e.response?.data?.error ||
-        "Could not start examination. Please allow fullscreen mode."
+        e.response?.data?.error || e.message ||
+        "Could not start examination. Camera permission and fullscreen access are required."
       );
 
       if (document.fullscreenElement) {
@@ -509,6 +544,100 @@ export default function App() {
       }
     }
   }
+
+  async function captureWebcamSnapshot() {
+    const video = videoRef.current;
+    if (!video || video.readyState < 2 || !video.videoWidth || cameraCaptureBusyRef.current) return;
+
+    cameraCaptureBusyRef.current = true;
+    try {
+      const maxWidth = 640;
+      const scale = Math.min(1, maxWidth / video.videoWidth);
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Could not prepare the camera image.");
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.55);
+      const imageData = dataUrl.substring(dataUrl.indexOf(",") + 1);
+
+      await api.post("/api/exam/capture-metadata", {
+        imageData,
+        mimeType: "image/jpeg",
+        width: canvas.width,
+        height: canvas.height
+      });
+    } catch (error: any) {
+      setMessage(error.response?.data?.error || "A camera snapshot could not be saved. Please check your connection.");
+    } finally {
+      cameraCaptureBusyRef.current = false;
+    }
+  }
+
+  function stopCameraMonitoring() {
+    if (cameraCaptureTimerRef.current !== null) {
+      window.clearInterval(cameraCaptureTimerRef.current);
+      cameraCaptureTimerRef.current = null;
+    }
+    cameraStreamRef.current?.getTracks().forEach(track => track.stop());
+    cameraStreamRef.current = null;
+    setCameraReady(false);
+  }
+
+  // Attach the authorized camera stream to the visible preview, save the first
+  // snapshot, and then continue capturing at the interval configured for the exam.
+  useEffect(() => {
+    if (role !== "student" || !examStarted || submitted) return;
+    const video = videoRef.current;
+    const stream = cameraStreamRef.current;
+    if (!video || !stream) return;
+
+    video.srcObject = stream;
+    const track = stream.getVideoTracks()[0];
+    const onCameraEnded = () => {
+      setCameraReady(false);
+      if (cameraCaptureTimerRef.current !== null) {
+        window.clearInterval(cameraCaptureTimerRef.current);
+        cameraCaptureTimerRef.current = null;
+      }
+      video.srcObject = null;
+      void reportViolation("camera_disconnected");
+    };
+    track?.addEventListener("ended", onCameraEnded);
+
+    let cancelled = false;
+    const beginCapture = async () => {
+      try {
+        await video.play();
+        if (video.readyState < 2) {
+          await new Promise<void>(resolve => {
+            video.addEventListener("loadeddata", () => resolve(), { once: true });
+          });
+        }
+        if (cancelled) return;
+        await captureWebcamSnapshot();
+        if (cancelled) return;
+        cameraCaptureTimerRef.current = window.setInterval(() => {
+          void captureWebcamSnapshot();
+        }, cameraCaptureIntervalSeconds * 1000);
+      } catch {
+        if (!cancelled) void reportViolation("camera_capture_unavailable");
+      }
+    };
+
+    void beginCapture();
+
+    return () => {
+      cancelled = true;
+      track?.removeEventListener("ended", onCameraEnded);
+      if (cameraCaptureTimerRef.current !== null) {
+        window.clearInterval(cameraCaptureTimerRef.current);
+        cameraCaptureTimerRef.current = null;
+      }
+      video.srcObject = null;
+    };
+  }, [role, examStarted, submitted, token, cameraCaptureIntervalSeconds]);
 
   // ===================================================
   // LOAD A PREVIOUSLY SUBMITTED RESULT
@@ -538,6 +667,7 @@ export default function App() {
   }
 
   async function backToStudentDashboard() {
+    stopCameraMonitoring();
     const savedToken = studentToken;
     if (savedToken) {
       setAuthToken(savedToken);
@@ -1158,6 +1288,8 @@ export default function App() {
         { reason }
       );
 
+      stopCameraMonitoring();
+
       setStudentExams(previous =>
         previous.map(exam =>
           exam.id === activeExamId
@@ -1312,6 +1444,7 @@ export default function App() {
   // ===================================================
 
   function logout() {
+    stopCameraMonitoring();
     localStorage.removeItem("exam_auth_role");
     localStorage.removeItem("exam_auth_token");
     setToken("");
@@ -2285,7 +2418,17 @@ export default function App() {
         </strong>
 
         <span>Time remaining: {fmt(remaining)}</span>
-        <span>Camera disabled</span>
+        <span style={{ color: cameraReady ? "#15803d" : "#b91c1c", fontWeight: 700 }}>
+          {cameraReady ? "Camera proctoring active" : "Camera disconnected"}
+        </span>
+        <video
+          ref={videoRef}
+          autoPlay
+          muted
+          playsInline
+          aria-label="Live camera preview for examination proctoring"
+          style={{ width: 120, height: 84, objectFit: "cover", borderRadius: 8, border: "2px solid #64748b", background: "#111827" }}
+        />
       </header>
 
       {!examStarted ? (

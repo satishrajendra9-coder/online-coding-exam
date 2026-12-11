@@ -790,6 +790,7 @@ app.post(
         examId: exam.id,
         examTitle: exam.title,
         deadlineAt: session.deadline_at,
+        captureIntervalSeconds: Number(exam.capture_interval_seconds || 30),
         status: session.status,
         resumed: Boolean(existingResult.rowCount)
       });
@@ -1306,33 +1307,59 @@ app.post(
   "/api/exam/capture-metadata",
   requireStudentSession,
   async (req: AuthRequest, res) => {
+    const parsed = z.object({
+      imageData: z.string().min(100).max(1500000).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+      mimeType: z.literal("image/jpeg"),
+      width: z.number().int().min(1).max(640),
+      height: z.number().int().min(1).max(480)
+    }).safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid camera image. Please allow camera access and try again." });
+    }
+
     const session = await pool.query(
-      `SELECT id,status
-       FROM exam_sessions
-       WHERE id=$1 AND student_id=$2`,
+      `SELECT s.id,s.status,s.deadline_at,e.capture_interval_seconds,
+              (SELECT MAX(captured_at) FROM exam_camera_captures c WHERE c.session_id=s.id) AS last_capture_at
+       FROM exam_sessions s
+       JOIN exams e ON e.id=s.exam_id
+       WHERE s.id=$1 AND s.student_id=$2`,
       [req.auth.sessionId, req.auth.studentId]
     );
 
-    if (!session.rowCount || session.rows[0].status !== "active") {
-      return res.status(403).json({
-        error: "Active examination session not found."
-      });
+    if (
+      !session.rowCount ||
+      session.rows[0].status !== "active" ||
+      new Date(session.rows[0].deadline_at).getTime() <= Date.now()
+    ) {
+      return res.status(403).json({ error: "Active examination session not found or its deadline has passed." });
     }
 
-    // This endpoint records metadata only.
-    // It does not store actual webcam image bytes.
+    const intervalMs = Math.max(10, Number(session.rows[0].capture_interval_seconds || 30)) * 1000;
+    const lastCapture = session.rows[0].last_capture_at
+      ? new Date(session.rows[0].last_capture_at).getTime()
+      : 0;
+    if (lastCapture && Date.now() - lastCapture < intervalMs - 1000) {
+      return res.status(429).json({ error: "The next camera snapshot is not due yet." });
+    }
+
+    const imageBuffer = Buffer.from(parsed.data.imageData, "base64");
+    if (
+      imageBuffer.length < 4 ||
+      imageBuffer.length > 1100000 ||
+      imageBuffer[0] !== 0xff || imageBuffer[1] !== 0xd8 || imageBuffer[2] !== 0xff
+    ) {
+      return res.status(400).json({ error: "The uploaded image is not a valid JPEG snapshot." });
+    }
 
     await pool.query(
-      `INSERT INTO webcam_captures
-       (session_id,upload_status)
-       VALUES($1,'metadata_only')`,
-      [req.auth.sessionId]
+      `INSERT INTO exam_camera_captures
+       (session_id,image_data,mime_type,image_width,image_height,byte_size)
+       VALUES($1,$2,'image/jpeg',$3,$4,$5)`,
+      [req.auth.sessionId, imageBuffer, parsed.data.width, parsed.data.height, imageBuffer.length]
     );
 
-    return res.status(202).json({
-      accepted: true,
-      note: "Metadata recorded; actual image storage is not configured."
-    });
+    return res.status(201).json({ accepted: true, stored: true });
   }
 );
 
@@ -1771,6 +1798,11 @@ app.delete(
       );
       await client.query(
         `DELETE FROM webcam_captures
+         WHERE session_id IN (SELECT id FROM exam_sessions WHERE exam_id=$1)`,
+        [examId]
+      );
+      await client.query(
+        `DELETE FROM exam_camera_captures
          WHERE session_id IN (SELECT id FROM exam_sessions WHERE exam_id=$1)`,
         [examId]
       );
@@ -2489,6 +2521,20 @@ async function startServer() {
       ADD COLUMN IF NOT EXISTS login_course TEXT,
       ADD COLUMN IF NOT EXISTS login_passing_year INTEGER,
       ADD COLUMN IF NOT EXISTS login_section TEXT;
+
+    CREATE TABLE IF NOT EXISTS exam_camera_captures (
+      id BIGSERIAL PRIMARY KEY,
+      session_id UUID NOT NULL REFERENCES exam_sessions(id) ON DELETE CASCADE,
+      captured_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      image_data BYTEA NOT NULL,
+      mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
+      image_width INTEGER NOT NULL,
+      image_height INTEGER NOT NULL,
+      byte_size INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS exam_camera_captures_session_time_idx
+      ON exam_camera_captures(session_id, captured_at DESC);
   `);
 
   app.listen(
