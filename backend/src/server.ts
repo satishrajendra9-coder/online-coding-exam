@@ -1,7 +1,7 @@
 
 import express from "express";
 import cors from "cors";
-import helmet from "helmet";
+import helmetModule from "helmet";
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
 import crypto from "node:crypto";
@@ -24,7 +24,7 @@ dotenv.config();
 
 const app = express();
 
-app.use(helmet());
+app.use(helmetModule());
 app.use(cors({
   origin: process.env.FRONTEND_ORIGIN || "http://localhost:5173"
 }));
