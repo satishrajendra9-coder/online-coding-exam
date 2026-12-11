@@ -130,6 +130,13 @@ function formatExecutionResults(results: any): string {
 
 export default function App() {
   const [loginMode, setLoginMode] = useState<"student" | "admin">("student");
+  const [authPage, setAuthPage] = useState<"login" | "register">("login");
+
+  const [registrationName, setRegistrationName] = useState("");
+  const [registrationRoll, setRegistrationRoll] = useState("");
+  const [registrationEmail, setRegistrationEmail] = useState("");
+  const [registrationOtp, setRegistrationOtp] = useState("");
+  const [registrationOtpSent, setRegistrationOtpSent] = useState(false);
 
   const [studentName, setStudentName] = useState("");
   const [course, setCourse] = useState("");
@@ -208,6 +215,7 @@ export default function App() {
   const [creatingExam, setCreatingExam] = useState(false);
   const [creatingQuestion, setCreatingQuestion] = useState(false);
   const [publishingExam, setPublishingExam] = useState(false);
+  const [removingExamId, setRemovingExamId] = useState("");
   const [downloadingReport, setDownloadingReport] = useState(false);
 
   const q = questions[index];
@@ -301,9 +309,8 @@ export default function App() {
     }
 
     try {
-      // Only roll number is checked against the Students table.
-      // Name, course, passing year and section are collected as login details.
-      // The entered email address is used to deliver and verify the OTP.
+      // The backend validates that both the roll number and email match
+      // the student's registered account before sending a login OTP.
       await api.post("/api/auth/request-otp", {
         studentName: studentName.trim(),
         course,
@@ -314,12 +321,60 @@ export default function App() {
       });
 
       setOtpSent(true);
+      setOtp("");
       setMessage("OTP sent to your email.");
 
     } catch (e: any) {
       setMessage(
         e.response?.data?.error || "Could not send OTP."
       );
+    }
+  }
+
+  async function requestRegistrationOtp() {
+    if (!registrationName.trim() || !registrationRoll.trim() || !registrationEmail.trim()) {
+      setMessage("Enter your full name, roll number and email address.");
+      return;
+    }
+
+    try {
+      await api.post("/api/auth/register/request-otp", {
+        studentName: registrationName.trim(),
+        rollNumber: registrationRoll.trim(),
+        email: registrationEmail.trim()
+      });
+      setRegistrationOtpSent(true);
+      setRegistrationOtp("");
+      setMessage("Registration OTP sent. Check your email. The OTP expires in 5 minutes.");
+    } catch (error: any) {
+      setMessage(error.response?.data?.error || "Could not send registration OTP.");
+    }
+  }
+
+  async function verifyRegistrationOtp() {
+    if (!/^\d{6}$/.test(registrationOtp.trim())) {
+      setMessage("Enter the six-digit registration OTP.");
+      return;
+    }
+
+    try {
+      const response = await api.post("/api/auth/register/verify-otp", {
+        studentName: registrationName.trim(),
+        rollNumber: registrationRoll.trim(),
+        email: registrationEmail.trim(),
+        otp: registrationOtp.trim()
+      });
+      setRoll(registrationRoll.trim());
+      setEmail(registrationEmail.trim());
+      setRegistrationOtp("");
+      setRegistrationOtpSent(false);
+      setAuthPage("login");
+      setLoginMode("student");
+      setOtpSent(false);
+      setOtp("");
+      setMessage(response.data.message || "Registration successful. You can now log in.");
+    } catch (error: any) {
+      setMessage(error.response?.data?.error || "Registration verification failed.");
     }
   }
 
@@ -653,6 +708,38 @@ export default function App() {
       setMessage(
         e.response?.data?.error || "Administrator login failed."
       );
+    }
+  }
+
+  // ===================================================
+  // ADMIN REMOVE EXAMINATION
+  // ===================================================
+
+  async function removeAdminExam(exam: Exam) {
+    const confirmed = window.confirm(
+      `Permanently remove "${exam.title}"? This will also delete its questions, test cases, student sessions, submissions, violations, webcam captures and admin drafts. This action cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    setRemovingExamId(exam.id);
+    try {
+      const response = await api.delete(`/api/admin/exams/${exam.id}`);
+      const refreshed = await api.get("/api/admin/exams");
+      setAdminExams(refreshed.data.exams || []);
+
+      if (adminExamId === exam.id) {
+        setAdminExamId("");
+        setQuestions([]);
+        setIndex(0);
+        setCodes({});
+      }
+      if (reportExamId === exam.id) setReportExamId("");
+
+      setMessage(response.data.message || "Examination removed successfully.");
+    } catch (error: any) {
+      setMessage(error.response?.data?.error || "Could not remove the examination.");
+    } finally {
+      setRemovingExamId("");
     }
   }
 
@@ -1260,8 +1347,9 @@ export default function App() {
 
           <div className="toolbar">
             <button
-              className={loginMode === "student" ? "" : "secondary"}
+              className={authPage === "login" && loginMode === "student" ? "" : "secondary"}
               onClick={() => {
+                setAuthPage("login");
                 setLoginMode("student");
                 setMessage("");
               }}
@@ -1270,8 +1358,19 @@ export default function App() {
             </button>
 
             <button
-              className={loginMode === "admin" ? "" : "secondary"}
+              className={authPage === "register" ? "" : "secondary"}
               onClick={() => {
+                setAuthPage("register");
+                setMessage("");
+              }}
+            >
+              Student Registration
+            </button>
+
+            <button
+              className={authPage === "login" && loginMode === "admin" ? "" : "secondary"}
+              onClick={() => {
+                setAuthPage("login");
                 setLoginMode("admin");
                 setMessage("");
               }}
@@ -1280,7 +1379,58 @@ export default function App() {
             </button>
           </div>
 
-          {loginMode === "student" ? (
+          {authPage === "register" ? (
+            <>
+              <p>Register using your full name, college roll number and email address.</p>
+              <label>Full Name</label>
+              <input
+                value={registrationName}
+                onChange={event => setRegistrationName(event.target.value)}
+                placeholder="Enter your full name"
+                autoComplete="name"
+              />
+
+              <label>Roll Number</label>
+              <input
+                value={registrationRoll}
+                onChange={event => setRegistrationRoll(event.target.value)}
+                placeholder="Enter your roll number"
+                autoComplete="username"
+              />
+
+              <label>Email ID</label>
+              <input
+                type="email"
+                value={registrationEmail}
+                onChange={event => setRegistrationEmail(event.target.value)}
+                placeholder="Enter the email address you want to register"
+                autoComplete="email"
+              />
+
+              {!registrationOtpSent ? (
+                <button onClick={() => void requestRegistrationOtp()}>
+                  Send Registration OTP
+                </button>
+              ) : (
+                <>
+                  <label>6-digit OTP</label>
+                  <input
+                    value={registrationOtp}
+                    onChange={event => setRegistrationOtp(event.target.value)}
+                    maxLength={6}
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                  />
+                  <button onClick={() => void verifyRegistrationOtp()}>
+                    Verify OTP & Register
+                  </button>
+                  <button type="button" onClick={() => void requestRegistrationOtp()}>
+                    Resend Registration OTP
+                  </button>
+                </>
+              )}
+            </>
+          ) : loginMode === "student" ? (
             <>
               <p>Student examination login</p>
 
@@ -1330,7 +1480,7 @@ export default function App() {
               <input
                 value={email}
                 onChange={event => setEmail(event.target.value)}
-                placeholder="Any valid email address"
+                placeholder="Enter your registered email address"
                 type="email"
               />
 
@@ -1349,6 +1499,9 @@ export default function App() {
 
                   <button onClick={() => void verifyOtp()}>
                     Verify OTP
+                  </button>
+                  <button type="button" onClick={() => void requestOtp()}>
+                    Resend OTP
                   </button>
                 </>
               )}
@@ -1703,6 +1856,33 @@ export default function App() {
             {creatingExam ? "Creating..." : "Create Examination"}
           </button>
 
+        </section>
+
+        <section className="panel" style={{ margin: 12 }}>
+          <h2>Manage Examinations</h2>
+          <p>Remove an examination that is no longer required. Removal permanently deletes its related questions and examination records.</p>
+          {adminExams.length === 0 ? (
+            <p>No examinations are available.</p>
+          ) : (
+            <div style={{ display: "grid", gap: 10 }}>
+              {adminExams.map(exam => (
+                <div key={`manage-${exam.id}`} className="toolbar" style={{ justifyContent: "space-between", alignItems: "center", gap: 12, border: "1px solid #d1d5db", borderRadius: 8, padding: 12 }}>
+                  <div>
+                    <strong>{exam.title}</strong>
+                    <div style={{ fontSize: 13, opacity: 0.8 }}>{exam.is_published ? "Published" : "Draft"}</div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={removingExamId === exam.id}
+                    onClick={() => void removeAdminExam(exam)}
+                    style={{ background: "#dc2626", color: "#ffffff", border: "1px solid #b91c1c", borderRadius: 8, padding: "9px 14px", fontWeight: 600, cursor: removingExamId === exam.id ? "not-allowed" : "pointer" }}
+                  >
+                    {removingExamId === exam.id ? "Removing..." : "Remove Examination"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         <section className="panel" style={{ margin: 12 }}>

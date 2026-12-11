@@ -1,7 +1,7 @@
 
 import express from "express";
 import cors from "cors";
-import helmetModule from "helmet";
+import helmet from "helmet";
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
 import crypto from "node:crypto";
@@ -24,8 +24,7 @@ dotenv.config();
 
 const app = express();
 
-const helmetMiddleware = helmetModule as unknown as () => express.RequestHandler;
-app.use(helmetMiddleware());
+app.use(helmet());
 app.use(cors({
   origin: process.env.FRONTEND_ORIGIN || "http://localhost:5173"
 }));
@@ -71,7 +70,7 @@ app.post("/api/auth/request-otp", async (req, res) => {
   const email = parsed.data.email.toLowerCase();
 
   const student = await pool.query(
-    "SELECT id FROM students WHERE roll_number=$1",
+    "SELECT id, roll_number, registered_email FROM students WHERE upper(btrim(roll_number))=upper($1) LIMIT 1",
     [rollNumber]
   );
 
@@ -81,15 +80,35 @@ app.post("/api/auth/request-otp", async (req, res) => {
     });
   }
 
+  const registeredEmail = String(student.rows[0].registered_email || "").toLowerCase();
+  if (!registeredEmail) {
+    return res.status(403).json({
+      error: "Please register your roll number and email before logging in."
+    });
+  }
+  if (registeredEmail !== email) {
+    return res.status(403).json({
+      error: "This email does not match the email registered with this roll number."
+    });
+  }
+
   const otp = String(
     crypto.randomInt(0, 1000000)
   ).padStart(6, "0");
 
+  // A resend replaces any earlier unused login OTP for this account.
+  await pool.query(
+    `UPDATE otp_challenges SET consumed_at=now()
+     WHERE upper(btrim(roll_number))=upper($1)
+       AND lower(email)=$2 AND purpose='login' AND consumed_at IS NULL`,
+    [String(student.rows[0].roll_number), email]
+  );
+
   await pool.query(
     `INSERT INTO otp_challenges
-     (roll_number,email,otp_hash,expires_at,student_name,course,passing_year,section)
-     VALUES($1,$2,$3,now()+interval '5 minutes',$4,$5,$6,$7)`,
-    [rollNumber, email, hashOtp(otp), studentName, course, passingYear, section]
+     (roll_number,email,otp_hash,expires_at,student_name,course,passing_year,section,purpose)
+     VALUES($1,$2,$3,now()+interval '5 minutes',$4,$5,$6,$7,'login')`,
+    [String(student.rows[0].roll_number), email, hashOtp(otp), studentName, course, passingYear, section]
   );
 
   await mailer.sendMail({
@@ -104,6 +123,177 @@ app.post("/api/auth/request-otp", async (req, res) => {
   });
 });
 
+
+// ==================================================
+// STUDENT REGISTRATION — ROLL NUMBER + EMAIL + OTP
+// ==================================================
+
+app.post("/api/auth/register/request-otp", async (req, res) => {
+  const parsed = z.object({
+    studentName: z.string().trim().min(1).max(150),
+    rollNumber: z.string().trim().min(1).max(80),
+    email: z.string().trim().email().max(254)
+  }).safeParse(req.body);
+
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Enter your full name, roll number and a valid email address." });
+  }
+
+  const studentName = parsed.data.studentName;
+  const rollNumber = parsed.data.rollNumber;
+  const email = parsed.data.email.toLowerCase();
+
+  try {
+    // Registration creates a new student. Existing roll numbers must not register again.
+    const existingStudent = await pool.query(
+      "SELECT id FROM students WHERE upper(btrim(roll_number))=upper($1) LIMIT 1",
+      [rollNumber]
+    );
+    if (existingStudent.rowCount) {
+      return res.status(409).json({ error: "This student is already registered. Please log in." });
+    }
+
+    const duplicateEmail = await pool.query(
+      "SELECT roll_number FROM students WHERE lower(registered_email)=lower($1) LIMIT 1",
+      [email]
+    );
+    if (duplicateEmail.rowCount) {
+      return res.status(409).json({ error: "This email address is already registered with another roll number." });
+    }
+
+    const otp = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+
+    // A resend replaces any earlier unused registration OTP for these details.
+    await pool.query(
+      `UPDATE otp_challenges SET consumed_at=now()
+       WHERE upper(btrim(roll_number))=upper($1)
+         AND lower(email)=$2 AND purpose='registration' AND consumed_at IS NULL`,
+      [rollNumber, email]
+    );
+
+    await pool.query(
+      `INSERT INTO otp_challenges (roll_number,email,otp_hash,expires_at,student_name,purpose)
+       VALUES($1,$2,$3,now()+interval '5 minutes',$4,'registration')`,
+      [rollNumber, email, hashOtp(otp), studentName]
+    );
+
+    await mailer.sendMail({
+      from: process.env.SMTP_FROM,
+      to: email,
+      subject: "Verify your examination account registration",
+      text: `Your registration OTP is ${otp}. It expires in 5 minutes. Do not share it.`
+    });
+
+    return res.json({ message: "Registration OTP sent. Check your email." });
+  } catch (error) {
+    console.error("Registration OTP request failed:", error);
+    return res.status(500).json({ error: "Could not send registration OTP. Check the backend terminal." });
+  }
+});
+
+app.post("/api/auth/register/verify-otp", async (req, res) => {
+  const parsed = z.object({
+    studentName: z.string().trim().min(1).max(150),
+    rollNumber: z.string().trim().min(1).max(80),
+    email: z.string().trim().email().max(254),
+    otp: z.string().trim().regex(/^\d{6}$/)
+  }).safeParse(req.body);
+
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Enter your name, roll number, valid email and six-digit OTP." });
+  }
+
+  const studentName = parsed.data.studentName;
+  const rollNumber = parsed.data.rollNumber;
+  const email = parsed.data.email.toLowerCase();
+  const otp = parsed.data.otp;
+  const client = await pool.connect();
+  let transactionStarted = false;
+
+  try {
+    await client.query("BEGIN");
+    transactionStarted = true;
+
+    const challengeResult = await client.query(
+      `SELECT * FROM otp_challenges
+       WHERE upper(btrim(roll_number))=upper($1) AND lower(email)=$2 AND purpose='registration'
+         AND consumed_at IS NULL
+       ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+      [rollNumber, email]
+    );
+
+    if (!challengeResult.rowCount) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+      return res.status(400).json({ error: "Registration OTP not found or already used. Request a new OTP." });
+    }
+
+    const challenge = challengeResult.rows[0];
+    if (String(challenge.student_name || "").trim() !== studentName) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+      return res.status(400).json({ error: "The name does not match the registration details. Request a new OTP." });
+    }
+
+    if (new Date(challenge.expires_at).getTime() <= Date.now() || Number(challenge.attempts) >= 5) {
+      await client.query("UPDATE otp_challenges SET consumed_at=now() WHERE id=$1", [challenge.id]);
+      await client.query("COMMIT");
+      transactionStarted = false;
+      return res.status(400).json({ error: "Registration OTP expired or attempt limit reached. Request a new OTP." });
+    }
+
+    await client.query("UPDATE otp_challenges SET attempts=attempts+1 WHERE id=$1", [challenge.id]);
+    if (hashOtp(otp) !== challenge.otp_hash) {
+      await client.query("COMMIT");
+      transactionStarted = false;
+      return res.status(400).json({ error: "Incorrect OTP. Check your email or request a new OTP." });
+    }
+
+    // Recheck both unique identifiers after OTP verification to prevent duplicate accounts.
+    const existingStudent = await client.query(
+      "SELECT id FROM students WHERE upper(btrim(roll_number))=upper($1) LIMIT 1 FOR UPDATE",
+      [rollNumber]
+    );
+    if (existingStudent.rowCount) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+      return res.status(409).json({ error: "This student is already registered. Please log in." });
+    }
+
+    const duplicateEmail = await client.query(
+      "SELECT id FROM students WHERE lower(registered_email)=lower($1) LIMIT 1",
+      [email]
+    );
+    if (duplicateEmail.rowCount) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+      return res.status(409).json({ error: "This email address is already registered with another roll number." });
+    }
+
+    await client.query(
+      "INSERT INTO students (roll_number, full_name, registered_email) VALUES ($1, $2, $3)",
+      [rollNumber, studentName, email]
+    );
+    await client.query("UPDATE otp_challenges SET consumed_at=now() WHERE id=$1", [challenge.id]);
+    await client.query("COMMIT");
+    transactionStarted = false;
+
+    return res.json({ message: "Registration successful. You can now log in." });
+  } catch (error: any) {
+    if (transactionStarted) {
+      try { await client.query("ROLLBACK"); } catch (rollbackError) {
+        console.error("Registration rollback failed:", rollbackError);
+      }
+    }
+    if (error?.code === "23505") {
+      return res.status(409).json({ error: "This roll number or email is already registered. Please log in or contact the administrator." });
+    }
+    console.error("Registration OTP verification failed:", error);
+    return res.status(500).json({ error: "Registration failed. Check the backend terminal." });
+  } finally {
+    client.release();
+  }
+});
 
 // ==================================================
 // VERIFY OTP — LOGIN ONLY, NO EXAM SESSION CREATED
@@ -136,8 +326,9 @@ app.post("/api/auth/verify-otp", async (req, res) => {
     const challengeResult = await client.query(
       `SELECT *
        FROM otp_challenges
-       WHERE roll_number=$1
+       WHERE upper(btrim(roll_number))=upper($1)
          AND lower(email)=$2
+         AND purpose='login'
          AND consumed_at IS NULL
        ORDER BY created_at DESC
        LIMIT 1
@@ -155,6 +346,27 @@ app.post("/api/auth/verify-otp", async (req, res) => {
     }
 
     const challenge = challengeResult.rows[0];
+
+    // Revalidate the roll number + registered email at OTP verification time.
+    // This prevents an OTP issued earlier from authenticating an email that is
+    // no longer registered against the supplied roll number.
+    const registeredStudentResult = await client.query(
+      `SELECT id, roll_number, full_name
+       FROM students
+       WHERE upper(btrim(roll_number))=upper($1)
+         AND lower(btrim(registered_email))=lower($2)
+       LIMIT 1
+       FOR UPDATE`,
+      [rollNumber, email]
+    );
+
+    if (!registeredStudentResult.rowCount) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+      return res.status(403).json({
+        error: "The roll number and email do not match a registered student account. Please register first or use your registered email."
+      });
+    }
 
     if (
       new Date(challenge.expires_at).getTime() <= Date.now() ||
@@ -187,23 +399,7 @@ app.post("/api/auth/verify-otp", async (req, res) => {
       });
     }
 
-    const studentResult = await client.query(
-      `SELECT id,roll_number,full_name
-       FROM students
-       WHERE roll_number=$1`,
-      [rollNumber]
-    );
-
-    if (!studentResult.rowCount) {
-      await client.query("ROLLBACK");
-      transactionStarted = false;
-
-      return res.status(404).json({
-        error: "Student roll number was not found."
-      });
-    }
-
-    const student = studentResult.rows[0];
+    const student = registeredStudentResult.rows[0];
 
     await client.query(
       "UPDATE otp_challenges SET consumed_at=now() WHERE id=$1",
@@ -1516,6 +1712,99 @@ app.get(
 );
 
 
+// --------------------------------------------------
+// ADMIN: REMOVE AN EXAMINATION AND ITS RELATED DATA
+// --------------------------------------------------
+app.delete(
+  "/api/admin/exams/:examId",
+  requireAdmin,
+  async (req: AuthRequest, res) => {
+    const examId = req.params.examId;
+    if (typeof examId !== "string" || !z.string().uuid().safeParse(examId).success) {
+      return res.status(400).json({ error: "Invalid examination ID." });
+    }
+
+    const client = await pool.connect();
+    let transactionStarted = false;
+
+    try {
+      await client.query("BEGIN");
+      transactionStarted = true;
+
+      const exam = await client.query(
+        "SELECT id,title FROM exams WHERE id=$1 FOR UPDATE",
+        [examId]
+      );
+
+      if (!exam.rowCount) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+        return res.status(404).json({ error: "Examination not found." });
+      }
+
+      const activeSessions = await client.query(
+        `SELECT COUNT(*)::int AS count
+         FROM exam_sessions
+         WHERE exam_id=$1 AND status='active'`,
+        [examId]
+      );
+
+      if (Number(activeSessions.rows[0].count) > 0) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+        return res.status(409).json({
+          error: "This examination has an active student session. It cannot be removed until the session is completed."
+        });
+      }
+
+      // Remove dependent records first so historical submissions, violations,
+      // captures, drafts, test cases and questions do not become orphaned.
+      await client.query(
+        `DELETE FROM submissions
+         WHERE session_id IN (SELECT id FROM exam_sessions WHERE exam_id=$1)`,
+        [examId]
+      );
+      await client.query(
+        `DELETE FROM violations
+         WHERE session_id IN (SELECT id FROM exam_sessions WHERE exam_id=$1)`,
+        [examId]
+      );
+      await client.query(
+        `DELETE FROM webcam_captures
+         WHERE session_id IN (SELECT id FROM exam_sessions WHERE exam_id=$1)`,
+        [examId]
+      );
+      await client.query("DELETE FROM admin_test_drafts WHERE exam_id=$1", [examId]);
+      await client.query(
+        `DELETE FROM test_cases
+         WHERE question_id IN (SELECT id FROM questions WHERE exam_id=$1)`,
+        [examId]
+      );
+      await client.query("DELETE FROM questions WHERE exam_id=$1", [examId]);
+      await client.query("DELETE FROM exam_sessions WHERE exam_id=$1", [examId]);
+      await client.query("DELETE FROM exams WHERE id=$1", [examId]);
+
+      await client.query("COMMIT");
+      transactionStarted = false;
+
+      return res.json({
+        message: `Examination "${exam.rows[0].title}" and its associated data were removed successfully.`
+      });
+    } catch (error) {
+      if (transactionStarted) {
+        await client.query("ROLLBACK").catch(() => undefined);
+      }
+      console.error("Admin examination removal failed:", error);
+      return res.status(500).json({
+        error: "Could not remove the examination. No partial deletion was committed. Check the backend logs."
+      });
+    } finally {
+      client.release();
+    }
+  }
+);
+
+
 app.post(
   "/api/admin/exams",
   requireAdmin,
@@ -2181,11 +2470,19 @@ app.post(
 async function startServer() {
   // Additive migrations: preserve existing student and examination records.
   await pool.query(`
+    ALTER TABLE students
+      ADD COLUMN IF NOT EXISTS registered_email TEXT;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS students_registered_email_unique
+      ON students (lower(registered_email))
+      WHERE registered_email IS NOT NULL AND registered_email <> '';
+
     ALTER TABLE otp_challenges
       ADD COLUMN IF NOT EXISTS student_name TEXT,
       ADD COLUMN IF NOT EXISTS course TEXT,
       ADD COLUMN IF NOT EXISTS passing_year INTEGER,
-      ADD COLUMN IF NOT EXISTS section TEXT;
+      ADD COLUMN IF NOT EXISTS section TEXT,
+      ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'login';
 
     ALTER TABLE exam_sessions
       ADD COLUMN IF NOT EXISTS login_name TEXT,
