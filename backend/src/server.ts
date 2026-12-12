@@ -24,8 +24,7 @@ dotenv.config();
 
 const app = express();
 
-const createHelmetMiddleware = helmetModule as unknown as () => import("express").RequestHandler;
-app.use(createHelmetMiddleware());
+app.use(helmetModule());
 app.use(cors({
   origin: process.env.FRONTEND_ORIGIN || "http://localhost:5173"
 }));
@@ -1037,13 +1036,24 @@ app.post(
         question.rows[0].memory_limit_kb
       );
 
+      // Judge0 status "Accepted" only means the program executed successfully.
+      // It does NOT mean that its output matches the expected answer.
+      const actualOutput = String(result.stdout ?? "").replace(/\r\n/g, "\n").trimEnd();
+      const expectedOutput = String(tc.expected_output ?? "").replace(/\r\n/g, "\n").trimEnd();
+      const executionSucceeded = result.status?.id === 3;
+      const passed = executionSucceeded && actualOutput === expectedOutput;
+
       results.push({
         input: tc.input_data,
         expectedOutput: tc.expected_output,
         actualOutput: result.stdout,
         stderr: result.stderr,
         compileOutput: result.compile_output,
-        status: result.status?.description
+        // Show Wrong Answer when execution succeeded but output differs.
+        status: executionSucceeded
+          ? (passed ? "Accepted" : "Wrong Answer")
+          : (result.status?.description || "Execution Failed"),
+        passed
       });
     }
 

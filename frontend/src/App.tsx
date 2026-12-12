@@ -119,8 +119,8 @@ function formatExecutionResults(results: any): string {
       `Status: ${item?.status ?? "Unknown"}`
     ];
 
-    if (item?.passed === true) lines.push("Result: Passed");
-    else if (item?.passed === false) lines.push("Result: Failed");
+    if (item?.passed === true) lines.push("Result: PASSED");
+    else if (item?.passed === false) lines.push("Result: FAILED — output does not match the expected output");
     if (item?.compileOutput) lines.push(`Compilation Message:\n${item.compileOutput}`);
     if (item?.stderr) lines.push(`Runtime Error:\n${item.stderr}`);
 
