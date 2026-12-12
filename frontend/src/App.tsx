@@ -177,6 +177,7 @@ export default function App() {
   const [deadline, setDeadline] = useState("");
   const [remaining, setRemaining] = useState(0);
   const [message, setMessage] = useState("");
+  const [output, setOutput] = useState("");
 
   const [examStarted, setExamStarted] = useState(false);
   const [submitted, setSubmitted] = useState(false);
@@ -1275,12 +1276,12 @@ export default function App() {
         payload
       );
 
-      setMessage(
+      setOutput(
         formatExecutionResults(response.data.results)
       );
 
     } catch (e: any) {
-      setMessage(
+      setOutput(
         e.response?.data?.error || "Code execution failed."
       );
     }
@@ -1300,13 +1301,13 @@ export default function App() {
         }
       );
 
-      setMessage(
+      setOutput(
         `Manual Evaluation\nMarks Awarded: ${response.data.marksAwarded}/${response.data.totalMarks}\n\n` +
         formatExecutionResults(response.data.results)
       );
 
     } catch (e: any) {
-      setMessage(
+      setOutput(
         e.response?.data?.error || "Manual evaluation failed."
       );
     }
@@ -1331,12 +1332,12 @@ export default function App() {
         }
       );
 
-      setMessage(
+      setOutput(
         formatExecutionResults(response.data.results)
       );
 
     } catch (e: any) {
-      setMessage(
+      setOutput(
         e.response?.data?.error || "Run failed."
       );
     }
@@ -1535,6 +1536,7 @@ export default function App() {
     setDeadline("");
 
     setMessage("");
+    setOutput("");
     setOtp("");
     setOtpSent(false);
   }
@@ -1579,7 +1581,7 @@ export default function App() {
                 setMessage("");
               }}
             >
-              Admin Login
+              Admin Testing
             </button>
           </div>
 
@@ -2405,6 +2407,7 @@ export default function App() {
                   onClick={() => {
                     void saveDraft();
                     setIndex(questionIndex);
+                    setOutput("");
                     void loadAdminDraft(adminExamId, question);
                   }}
                 >
@@ -2510,7 +2513,7 @@ export default function App() {
 
               <div className="output">
                 <b>Output / evaluation</b>
-                <pre>{message || "Run your code to see output."}</pre>
+                <pre>{output || "Run your code to see output."}</pre>
               </div>
             </section>
           </div>
@@ -2569,6 +2572,7 @@ export default function App() {
                 onClick={() => {
                   void saveDraft();
                   setIndex(questionIndex);
+                  setOutput("");
                 }}
               >
                 {questionIndex + 1}. {question.title}
@@ -2649,7 +2653,7 @@ export default function App() {
             <div className="output">
               <b>Output / status</b>
               <pre>
-                {message || "Run your code to see sample results."}
+                {output || "Run your code to see sample results."}
               </pre>
             </div>
           </section>
