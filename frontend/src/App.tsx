@@ -477,13 +477,29 @@ export default function App() {
     let requestedStream: MediaStream | null = null;
 
     try {
+      // Request fullscreen immediately from the Start/Resume button click.
+      // Browsers require a fresh user gesture; do this before modal dialogs
+      // and before awaiting camera permission.
+      if (!document.fullscreenElement) {
+        if (!document.documentElement.requestFullscreen) {
+          throw new Error("Fullscreen is not supported by this browser.");
+        }
+        await document.documentElement.requestFullscreen();
+      }
+
+      if (!document.fullscreenElement) {
+        throw new Error("Fullscreen could not be enabled. Please click Start/Resume again and allow fullscreen.");
+      }
+
       const consent = window.confirm(
         `Camera proctoring is required for "${exam.title}". Your camera will remain active during the examination, and still images will be saved in the examination database at the scheduled capture interval. Audio is not recorded. Continue?`
       );
-      if (!consent) return;
-
-      // Fullscreen must be requested directly from the student's click.
-      await document.documentElement.requestFullscreen();
+      if (!consent) {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen().catch(() => {});
+        }
+        return;
+      }
 
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("This browser does not support camera access. Use an updated browser over HTTPS.");
@@ -500,6 +516,11 @@ export default function App() {
       });
       cameraStreamRef.current = requestedStream;
       setCameraReady(true);
+
+      // Do not create an exam session unless fullscreen is still active.
+      if (!document.fullscreenElement) {
+        throw new Error("Fullscreen was exited before the examination could start. Please click Start/Resume again.");
+      }
 
       const started = await api.post(
         `/api/student/exams/${exam.id}/start`,
@@ -1508,7 +1529,7 @@ export default function App() {
                 setMessage("");
               }}
             >
-              Admin Login
+              Admin Testing
             </button>
           </div>
 
