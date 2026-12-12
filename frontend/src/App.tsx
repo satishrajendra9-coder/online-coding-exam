@@ -189,6 +189,13 @@ export default function App() {
   const cameraCaptureBusyRef = useRef(false);
 
   const [studentExams, setStudentExams] = useState<StudentExam[]>([]);
+  // Keep the empty-state message hidden until the first dashboard request finishes.
+  const [dashboardLoading, setDashboardLoading] = useState(() =>
+    localStorage.getItem("exam_auth_role") === "student" &&
+    Boolean(localStorage.getItem("exam_auth_token"))
+  );
+  const [dashboardLoaded, setDashboardLoaded] = useState(false);
+  const [dashboardError, setDashboardError] = useState("");
   const [activeExamId, setActiveExamId] = useState("");
   const [activeExamTitle, setActiveExamTitle] = useState("");
 
@@ -266,8 +273,25 @@ export default function App() {
   }
 
   async function refreshStudentDashboard() {
-    const response = await api.get("/api/student/dashboard");
-    setStudentExams(mapDashboardExams(response.data.exams || []));
+    // Show a loading message only for the initial load. Background refreshes
+    // should not make the dashboard flicker every few seconds.
+    if (!dashboardLoaded) setDashboardLoading(true);
+
+    try {
+      const response = await api.get("/api/student/dashboard");
+      setStudentExams(mapDashboardExams(response.data.exams || []));
+      setDashboardError("");
+      setDashboardLoaded(true);
+    } catch (error: any) {
+      setDashboardError(
+        error?.response?.data?.error ||
+        "Could not load examinations. Please check your connection and try again."
+      );
+      setDashboardLoaded(true);
+      throw error;
+    } finally {
+      setDashboardLoading(false);
+    }
   }
 
   // Restore the authenticated session and dashboard after a page refresh.
@@ -300,6 +324,13 @@ export default function App() {
           setStudentToken("");
           setRole("");
           setMessage("Your login session has expired. Please log in again.");
+        } else if (role === "student") {
+          setDashboardError(
+            error?.response?.data?.error ||
+            "Could not restore your session. Please check your connection and refresh."
+          );
+          setDashboardLoaded(true);
+          setDashboardLoading(false);
         } else {
           setMessage(error?.response?.data?.error || "Could not restore your session. Please check your connection and refresh.");
         }
@@ -409,6 +440,9 @@ export default function App() {
       setToken(response.data.token);
       setRole("student");
       setResultData(null);
+      setDashboardLoaded(false);
+      setDashboardLoading(true);
+      setDashboardError("");
 
       setActiveExamId("");
       setActiveExamTitle("");
@@ -1527,6 +1561,9 @@ export default function App() {
 
     setQuestions([]);
     setStudentExams([]);
+    setDashboardLoading(false);
+    setDashboardLoaded(false);
+    setDashboardError("");
 
     setActiveExamId("");
     setActiveExamTitle("");
@@ -1828,8 +1865,14 @@ export default function App() {
         </header>
 
         <section className="panel" style={{ margin: 12 }}>
-          {studentExams.length === 0 ? (
-            <p>No published examinations are available.</p>
+          {dashboardLoading && !dashboardLoaded ? (
+            <p>Loading examinations...</p>
+          ) : studentExams.length === 0 ? (
+            dashboardError ? (
+              <p className="notice">{dashboardError}</p>
+            ) : (
+              <p>No published examinations are available.</p>
+            )
           ) : (
             <>
               {([
@@ -1865,6 +1908,10 @@ export default function App() {
                 );
               })}
             </>
+          )}
+
+          {dashboardError && studentExams.length > 0 && (
+            <p className="notice">{dashboardError}</p>
           )}
 
           {message && (
