@@ -25,6 +25,8 @@ type Exam = {
   id: string;
   title: string;
   is_published: boolean;
+  starts_at?: string | null;
+  ends_at?: string | null;
 };
 
 type AdminTestCaseDraft = {
@@ -191,6 +193,10 @@ export default function App() {
 
   const [adminExams, setAdminExams] = useState<Exam[]>([]);
   const [adminExamId, setAdminExamId] = useState("");
+  const [republishStartDate, setRepublishStartDate] = useState("");
+  const [republishEndDate, setRepublishEndDate] = useState("");
+  const [republishStartTime, setRepublishStartTime] = useState("");
+  const [republishEndTime, setRepublishEndTime] = useState("");
   const [reportExamId, setReportExamId] = useState("");
   const [customInput, setCustomInput] = useState("");
 
@@ -253,7 +259,7 @@ export default function App() {
         createdAt: item.createdAt || null,
         startedAt: item.startedAt || null,
         submittedAt: item.submittedAt || null,
-        sortAt: item.submittedAt || item.startedAt || item.createdAt || null
+        sortAt: item.submittedAt || item.startedAt || null
       };
     });
   }
@@ -1051,8 +1057,38 @@ export default function App() {
   // ADMIN LOAD EXAM
   // ===================================================
 
+  function setRepublishScheduleFromExam(examId: string) {
+    const selectedExam = adminExams.find(exam => exam.id === examId);
+    if (!selectedExam) {
+      setRepublishStartDate("");
+      setRepublishEndDate("");
+      setRepublishStartTime("");
+      setRepublishEndTime("");
+      return;
+    }
+
+    const toLocalParts = (value?: string | null) => {
+      if (!value) return { date: "", time: "" };
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return { date: "", time: "" };
+      const pad = (part: number) => String(part).padStart(2, "0");
+      return {
+        date: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
+        time: `${pad(date.getHours())}:${pad(date.getMinutes())}`
+      };
+    };
+
+    const start = toLocalParts(selectedExam.starts_at);
+    const end = toLocalParts(selectedExam.ends_at);
+    setRepublishStartDate(start.date);
+    setRepublishEndDate(end.date);
+    setRepublishStartTime(start.time);
+    setRepublishEndTime(end.time);
+  }
+
   async function loadAdminExam(id: string) {
     setAdminExamId(id);
+    setRepublishScheduleFromExam(id);
     setQuestions([]);
     setIndex(0);
     setCodes({});
@@ -1091,11 +1127,27 @@ export default function App() {
   async function publishAdminExam() {
     if (!adminExamId) return;
 
+    if (!republishStartDate || !republishStartTime || !republishEndDate || !republishEndTime) {
+      setMessage("Set the new examination date, start time and end time before publishing.");
+      return;
+    }
+
+    const startsAt = new Date(`${republishStartDate}T${republishStartTime}`);
+    const endsAt = new Date(`${republishEndDate}T${republishEndTime}`);
+    if (Number.isNaN(startsAt.getTime()) || Number.isNaN(endsAt.getTime()) || endsAt <= startsAt) {
+      setMessage("The new end date/time must be later than the new start date/time.");
+      return;
+    }
+
     setPublishingExam(true);
 
     try {
       const response = await api.post(
-        `/api/admin/exams/${adminExamId}/publish`
+        `/api/admin/exams/${adminExamId}/publish`,
+        {
+          startsAt: startsAt.toISOString(),
+          endsAt: endsAt.toISOString()
+        }
       );
 
       const exams = await api.get("/api/admin/exams");
@@ -1703,10 +1755,11 @@ export default function App() {
         <p><strong>End Time:</strong> {exam.endsAt ? new Date(exam.endsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Not set"}</p>
         <p>Status: <strong>{exam.status}</strong></p>
         <p>Violations: {exam.violationCount}</p>
-        <p>
-          <strong>{exam.status === "Submitted" || exam.status === "Violated" ? "Submitted on:" : exam.startedAt ? "Started on:" : "Added on:"}</strong>{" "}
-          {exam.sortAt ? new Date(exam.sortAt).toLocaleString() : "Time not available"}
-        </p>
+        {(exam.status === "Submitted" || exam.status === "Violated") && exam.submittedAt ? (
+          <p><strong>Submitted on:</strong> {new Date(exam.submittedAt).toLocaleString()}</p>
+        ) : exam.startedAt ? (
+          <p><strong>Started on:</strong> {new Date(exam.startedAt).toLocaleString()}</p>
+        ) : null}
         {exam.status === "Not Started" || exam.status === "In Progress" ? (
           <button
             className="student-start-exam-button"
@@ -2121,6 +2174,49 @@ export default function App() {
                 </option>
               ))}
             </select>
+
+            <div className="toolbar" style={{ flexWrap: "wrap", gap: 12, marginTop: 12 }}>
+              <label>
+                New Start Date *
+                <input
+                  type="date"
+                  required
+                  value={republishStartDate}
+                  onChange={event => setRepublishStartDate(event.target.value)}
+                  style={{ display: "block", padding: 8, marginTop: 6 }}
+                />
+              </label>
+              <label>
+                New Start Time *
+                <input
+                  type="time"
+                  required
+                  value={republishStartTime}
+                  onChange={event => setRepublishStartTime(event.target.value)}
+                  style={{ display: "block", padding: 8, marginTop: 6 }}
+                />
+              </label>
+              <label>
+                New End Date *
+                <input
+                  type="date"
+                  required
+                  value={republishEndDate}
+                  onChange={event => setRepublishEndDate(event.target.value)}
+                  style={{ display: "block", padding: 8, marginTop: 6 }}
+                />
+              </label>
+              <label>
+                New End Time *
+                <input
+                  type="time"
+                  required
+                  value={republishEndTime}
+                  onChange={event => setRepublishEndTime(event.target.value)}
+                  style={{ display: "block", padding: 8, marginTop: 6 }}
+                />
+              </label>
+            </div>
 
             <button
               disabled={!adminExamId || publishingExam}

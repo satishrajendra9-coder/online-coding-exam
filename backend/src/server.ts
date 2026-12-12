@@ -1642,7 +1642,7 @@ app.get(
   requireAdmin,
   async (_req: AuthRequest, res) => {
     const result = await pool.query(
-      `SELECT id,title,is_published,created_at
+      `SELECT id,title,is_published,starts_at,ends_at,created_at
        FROM exams
        ORDER BY created_at DESC`
     );
@@ -2159,6 +2159,24 @@ app.post(
   requireAdmin,
   async (req: AuthRequest, res) => {
     const examId = req.params.examId;
+    const schedule = z.object({
+      startsAt: z.string().min(1).refine(value => !Number.isNaN(Date.parse(value)), "Invalid start date/time"),
+      endsAt: z.string().min(1).refine(value => !Number.isNaN(Date.parse(value)), "Invalid end date/time")
+    }).safeParse(req.body);
+
+    if (!schedule.success) {
+      return res.status(400).json({
+        error: "Provide a valid new examination start and end date/time."
+      });
+    }
+
+    const startsAt = new Date(schedule.data.startsAt);
+    const endsAt = new Date(schedule.data.endsAt);
+    if (endsAt.getTime() <= startsAt.getTime()) {
+      return res.status(400).json({
+        error: "The new examination end date/time must be later than the start date/time."
+      });
+    }
 
     try {
       const examResult = await pool.query(
@@ -2204,10 +2222,12 @@ app.post(
       const updated = await pool.query(
         `UPDATE exams
          SET is_published=TRUE,
+             starts_at=$2::timestamptz,
+             ends_at=$3::timestamptz,
              publish_version=publish_version+1
          WHERE id=$1
-         RETURNING id,title,is_published,publish_version`,
-        [examId]
+         RETURNING id,title,is_published,starts_at,ends_at,publish_version`,
+        [examId, startsAt.toISOString(), endsAt.toISOString()]
       );
 
       return res.json({
