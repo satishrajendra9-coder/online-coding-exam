@@ -2633,7 +2633,7 @@ export default function App() {
                     <td style={{ padding: 8, borderTop: "1px solid #ddd", whiteSpace: "nowrap" }}>{new Date(event.createdAt).toLocaleString()}</td>
                     <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{event.studentName || "Unknown"}</td>
                     <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{event.rollNumber || "—"}</td>
-                    <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{event.eventType.replaceAll("_", " ")}</td>
+                    <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{event.eventType.replace(/_/g, " ")}</td>
                     <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{event.severity}</td>
                     <td style={{ padding: 8, borderTop: "1px solid #ddd", maxWidth: 280, overflowWrap: "anywhere" }}>{JSON.stringify(event.details || {})}</td>
                   </tr>
