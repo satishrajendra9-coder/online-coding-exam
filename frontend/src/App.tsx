@@ -1956,7 +1956,7 @@ export default function App() {
           </button>
         </header>
 
-        <section className="panel" style={{ margin: 12 }}>
+        <section className="panel admin-section admin-create-exam" style={{ margin: 12 }}>
           <h2>Create Examination</h2>
 
           <label>Examination Title</label>
@@ -2067,7 +2067,7 @@ export default function App() {
 
         </section>
 
-        <section className="panel" style={{ margin: 12 }}>
+        <section className="panel admin-section admin-manage-exams" style={{ margin: 12 }}>
           <h2>Manage Examinations</h2>
           <p>Remove an examination that is no longer required. Removal permanently deletes its related questions and examination records.</p>
           {adminExams.length === 0 ? (
@@ -2094,7 +2094,7 @@ export default function App() {
           )}
         </section>
 
-        <section className="panel" style={{ margin: 12 }}>
+        <section className="panel admin-section admin-submission-reports" style={{ margin: 12 }}>
           <h2>Student Submission Reports</h2>
           <p>
             Select an examination and download the student submission report,
@@ -2149,7 +2149,7 @@ export default function App() {
           </div>
         </section>
 
-        <section className="panel" style={{ margin: 12 }}>
+        <section className="panel admin-section admin-code-testing" style={{ margin: 12 }}>
           <hr style={{ margin: "18px 0" }} />
 
           <h2>Administrator Code Testing</h2>
@@ -2242,7 +2242,7 @@ export default function App() {
         </section>
 
         {adminExamId && (
-          <section className="panel" style={{ margin: 12 }}>
+          <section className="panel admin-section admin-create-problem" style={{ margin: 12 }}>
             <h2>Create Problem Statement</h2>
             <p>
               Add a coding question to the selected examination. At least one test case is required.
