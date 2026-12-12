@@ -1,4 +1,3 @@
-
 import jwt, { JwtPayload } from "jsonwebtoken";
 import crypto from "node:crypto";
 import {
@@ -7,6 +6,9 @@ import {
   NextFunction,
   RequestHandler
 } from "express";
+import { pool } from "./db.js";
+
+export type AdminRole = "super_admin" | "admin";
 
 interface AuthPayload extends JwtPayload {
   role: "student" | "admin";
@@ -14,9 +16,13 @@ interface AuthPayload extends JwtPayload {
   sessionId?: string;
   adminId?: string;
   email?: string;
+  adminRole?: AdminRole;
 }
 
-// Extend Express Request globally.
+export interface AuthRequest extends Request {
+  auth: AuthPayload;
+}
+
 declare global {
   namespace Express {
     interface Request {
@@ -25,138 +31,120 @@ declare global {
   }
 }
 
-export interface AuthRequest extends Request {}
+function jwtSecret(): string {
+  const secret = process.env.JWT_SECRET || process.env.JWT_ACCESS_SECRET;
+  if (!secret) throw new Error("JWT_SECRET (or JWT_ACCESS_SECRET) must be configured.");
+  return secret;
+}
 
-const secret = () => {
-  const value = process.env.JWT_SECRET;
+function sign(payload: AuthPayload, expiresIn: string | number): string {
+  return jwt.sign(payload, jwtSecret(), { expiresIn: expiresIn as any });
+}
 
-  if (!value && process.env.NODE_ENV === "production") {
-    throw new Error("JWT_SECRET is required in production.");
+export function signStudent(studentId: string): string {
+  return sign({ role: "student", studentId }, "12h");
+}
+
+export function signSession(sessionId: string, studentId: string): string {
+  return sign({ role: "student", sessionId, studentId }, "12h");
+}
+
+// Administrator privileges are always loaded from PostgreSQL by requireAdmin;
+// the JWT deliberately does not carry an authoritative role.
+export function signAdmin(adminId: string, email: string): string {
+  return sign({ role: "admin", adminId, email }, "12h");
+}
+
+export function hashOtp(otp: string): string {
+  return crypto.createHash("sha256").update(otp).digest("hex");
+}
+
+function readToken(req: Request): AuthPayload | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith("Bearer ")) return null;
+  try {
+    return jwt.verify(header.slice(7), jwtSecret()) as AuthPayload;
+  } catch {
+    return null;
   }
+}
 
-  return value || "development-only-change-me";
+export const requireStudent: RequestHandler = (req, res, next) => {
+  const payload = readToken(req);
+  if (!payload || payload.role !== "student" || !payload.studentId || payload.sessionId) {
+    return res.status(401).json({ error: "Student authentication required." });
+  }
+  (req as AuthRequest).auth = payload;
+  next();
 };
 
-export function signStudent(studentId: string) {
-  return jwt.sign(
-    { studentId, role: "student" },
-    secret(),
-    { expiresIn: "12h" }
-  );
-}
-
-export function signSession(
-  sessionId: string,
-  studentId: string
-) {
-  return jwt.sign(
-    { sessionId, studentId, role: "student" },
-    secret(),
-    { expiresIn: "12h" }
-  );
-}
-
-export function signAdmin(adminId: string, email: string) {
-  return jwt.sign(
-    { adminId, email, role: "admin" },
-    secret(),
-    { expiresIn: "12h" }
-  );
-}
-
-export function hashOtp(otp: string) {
-  return crypto
-    .createHmac(
-      "sha256",
-      process.env.OTP_PEPPER || "dev-pepper"
-    )
-    .update(otp)
-    .digest("hex");
-}
-
-function readToken(req: Request): AuthPayload {
-  const header = req.headers.authorization || "";
-
-  const token = header.startsWith("Bearer ")
-    ? header.slice(7)
-    : "";
-
-  if (!token) {
-    throw new Error("Authentication token missing.");
+export const requireStudentSession: RequestHandler = async (req, res, next) => {
+  const payload = readToken(req);
+  if (!payload || payload.role !== "student" || !payload.studentId || !payload.sessionId) {
+    return res.status(401).json({ error: "Active examination session authentication required." });
   }
 
-  const decoded = jwt.verify(token, secret());
-
-  if (typeof decoded === "string") {
-    throw new Error("Invalid authentication token.");
-  }
-
-  return decoded as AuthPayload;
-}
-
-export const requireStudent: RequestHandler = (
-  req,
-  res,
-  next
-) => {
   try {
-    const auth = readToken(req);
+    const result = await pool.query(
+      `SELECT id,student_id,status,deadline_at
+       FROM exam_sessions
+       WHERE id=$1 AND student_id=$2
+       LIMIT 1`,
+      [payload.sessionId, payload.studentId]
+    );
 
-    if (auth.role !== "student" || !auth.studentId) {
-      throw new Error("Wrong student token.");
+    if (!result.rowCount || result.rows[0].status !== "active") {
+      return res.status(403).json({ error: "Examination session is not active." });
+    }
+    if (new Date(result.rows[0].deadline_at).getTime() <= Date.now()) {
+      return res.status(403).json({ error: "Examination session has expired." });
     }
 
-    req.auth = auth;
+    (req as AuthRequest).auth = payload;
     next();
-  } catch {
-    res.status(401).json({
-      error: "Student authentication required."
-    });
+  } catch (error) {
+    next(error);
   }
 };
 
-export const requireStudentSession: RequestHandler = (
-  req,
-  res,
-  next
-) => {
-  try {
-    const auth = readToken(req);
+export const requireAdmin: RequestHandler = async (req, res, next) => {
+  const payload = readToken(req);
+  if (!payload || payload.role !== "admin" || !payload.adminId) {
+    return res.status(401).json({ error: "Administrator authentication required." });
+  }
 
-    if (
-      auth.role !== "student" ||
-      !auth.studentId ||
-      !auth.sessionId
-    ) {
-      throw new Error("Examination session token required.");
+  try {
+    const result = await pool.query(
+      `SELECT id,email,role,is_active
+       FROM admins
+       WHERE id=$1
+       LIMIT 1`,
+      [payload.adminId]
+    );
+
+    if (!result.rowCount || result.rows[0].is_active !== true) {
+      return res.status(401).json({ error: "Administrator account is inactive or no longer exists." });
     }
 
-    req.auth = auth;
+    const role = result.rows[0].role;
+    if (role !== "admin" && role !== "super_admin") {
+      return res.status(403).json({ error: "Administrator role is not valid." });
+    }
+
+    (req as AuthRequest).auth = {
+      ...payload,
+      email: result.rows[0].email,
+      adminRole: role as AdminRole
+    };
     next();
-  } catch {
-    res.status(401).json({
-      error: "Active examination session authentication required."
-    });
+  } catch (error) {
+    next(error);
   }
 };
 
-export const requireAdmin: RequestHandler = (
-  req,
-  res,
-  next
-) => {
-  try {
-    const auth = readToken(req);
-
-    if (auth.role !== "admin" || !auth.adminId) {
-      throw new Error("Wrong administrator token.");
-    }
-
-    req.auth = auth;
-    next();
-  } catch {
-    res.status(401).json({
-      error: "Administrator authentication required."
-    });
+export const requireSuperAdmin: RequestHandler = (req, res, next) => {
+  if ((req as AuthRequest).auth?.adminRole !== "super_admin") {
+    return res.status(403).json({ error: "Super Administrator privileges are required." });
   }
+  next();
 };

@@ -159,6 +159,18 @@ export default function App() {
     const savedRole = localStorage.getItem("exam_auth_role");
     return savedRole === "student" || savedRole === "admin" ? savedRole : "";
   });
+  const [adminRole, setAdminRole] = useState<"super_admin" | "admin" | "">("");
+  const [managedAdmins, setManagedAdmins] = useState<Array<{
+    id: string; email: string; displayName: string; role: "super_admin" | "admin";
+    isActive: boolean; createdAt?: string;
+  }>>([]);
+  const [adminFormId, setAdminFormId] = useState("");
+  const [adminFormName, setAdminFormName] = useState("");
+  const [adminFormEmail, setAdminFormEmail] = useState("");
+  const [adminFormPassword, setAdminFormPassword] = useState("");
+  const [adminFormRole, setAdminFormRole] = useState<"super_admin" | "admin">("admin");
+  const [adminListLoading, setAdminListLoading] = useState(false);
+  const [adminSaving, setAdminSaving] = useState(false);
   const [token, setAuthToken] = useState(() =>
     localStorage.getItem("exam_auth_token") || ""
   );
@@ -311,14 +323,25 @@ export default function App() {
           await refreshStudentDashboard();
         } else {
           setToken(token);
+          // The server is authoritative for the administrator's current role.
+          const profile = await api.get("/api/admin/me");
+          const currentRole = profile.data?.admin?.role;
+          if (currentRole !== "super_admin" && currentRole !== "admin") {
+            throw { response: { status: 403, data: { error: "Administrator role could not be verified." } } };
+          }
+          setAdminRole(currentRole);
+          localStorage.setItem("exam_admin_role", currentRole);
           const response = await api.get("/api/admin/exams");
           setAdminExams(response.data.exams || []);
+          if (currentRole === "super_admin") await loadManagedAdmins();
         }
       } catch (error: any) {
         const status = error?.response?.status;
         if (status === 401 || status === 403) {
           localStorage.removeItem("exam_auth_role");
           localStorage.removeItem("exam_auth_token");
+          localStorage.removeItem("exam_admin_role");
+          setAdminRole("");
           setToken("");
           setAuthToken("");
           setStudentToken("");
@@ -867,6 +890,88 @@ export default function App() {
   }
 
   // ===================================================
+  // SUPER ADMIN: ADMINISTRATOR MANAGEMENT
+  // ===================================================
+
+  async function loadManagedAdmins() {
+    setAdminListLoading(true);
+    try {
+      const response = await api.get("/api/admin/admins");
+      setManagedAdmins(response.data.admins || []);
+    } catch (error: any) {
+      setMessage(error.response?.data?.error || "Could not load administrator accounts.");
+    } finally {
+      setAdminListLoading(false);
+    }
+  }
+
+  function beginAdminEdit(admin: (typeof managedAdmins)[number]) {
+    setAdminFormId(admin.id);
+    setAdminFormName(admin.displayName);
+    setAdminFormEmail(admin.email);
+    setAdminFormRole(admin.role);
+    setAdminFormPassword("");
+  }
+
+  function resetAdminForm() {
+    setAdminFormId("");
+    setAdminFormName("");
+    setAdminFormEmail("");
+    setAdminFormPassword("");
+    setAdminFormRole("admin");
+  }
+
+  async function saveManagedAdmin() {
+    if (!adminFormName.trim() || !adminFormEmail.trim() || (!adminFormId && adminFormPassword.length < 8)) {
+      setMessage("Enter the administrator name, valid email and a password of at least 8 characters for a new account.");
+      return;
+    }
+    setAdminSaving(true);
+    try {
+      const payload: any = {
+        displayName: adminFormName.trim(), email: adminFormEmail.trim(), role: adminFormRole
+      };
+      if (adminFormPassword) payload.password = adminFormPassword;
+      if (adminFormId) {
+        await api.put(`/api/admin/admins/${adminFormId}`, payload);
+        setMessage("Administrator account updated successfully.");
+      } else {
+        payload.password = adminFormPassword;
+        await api.post("/api/admin/admins", payload);
+        setMessage("Administrator account created successfully.");
+      }
+      resetAdminForm();
+      await loadManagedAdmins();
+    } catch (error: any) {
+      setMessage(error.response?.data?.error || "Could not save administrator account.");
+    } finally {
+      setAdminSaving(false);
+    }
+  }
+
+  async function changeManagedAdminStatus(admin: (typeof managedAdmins)[number]) {
+    try {
+      await api.patch(`/api/admin/admins/${admin.id}/status`, { isActive: !admin.isActive });
+      setMessage(`Administrator ${admin.isActive ? "deactivated" : "activated"} successfully.`);
+      await loadManagedAdmins();
+    } catch (error: any) {
+      setMessage(error.response?.data?.error || "Could not change administrator status.");
+    }
+  }
+
+  async function deleteManagedAdmin(admin: (typeof managedAdmins)[number]) {
+    if (!window.confirm(`Permanently delete administrator ${admin.email}?`)) return;
+    try {
+      await api.delete(`/api/admin/admins/${admin.id}`);
+      setMessage("Administrator deleted successfully.");
+      if (adminFormId === admin.id) resetAdminForm();
+      await loadManagedAdmins();
+    } catch (error: any) {
+      setMessage(error.response?.data?.error || "Could not delete administrator.");
+    }
+  }
+
+  // ===================================================
   // ADMIN LOGIN
   // ===================================================
 
@@ -887,12 +992,17 @@ export default function App() {
       setToken(response.data.token);
       setRole("admin");
 
+      const profile = await api.get("/api/admin/me");
+      const currentRole = profile.data?.admin?.role;
+      if (currentRole !== "super_admin" && currentRole !== "admin") {
+        throw new Error("The server returned an invalid administrator role.");
+      }
+      setAdminRole(currentRole);
+      localStorage.setItem("exam_admin_role", currentRole);
       const exams = await api.get("/api/admin/exams");
-
-      setAdminExams(exams.data.exams);
-      setMessage(
-        "Administrator login successful. Select an examination to test."
-      );
+      setAdminExams(exams.data.exams || []);
+      if (currentRole === "super_admin") await loadManagedAdmins();
+      setMessage("Administrator login successful. Select an examination to test.");
 
     } catch (e: any) {
       setMessage(
@@ -1553,6 +1663,10 @@ export default function App() {
     stopCameraMonitoring();
     localStorage.removeItem("exam_auth_role");
     localStorage.removeItem("exam_auth_token");
+    localStorage.removeItem("exam_admin_role");
+    setAdminRole("");
+    setManagedAdmins([]);
+    resetAdminForm();
     setToken("");
     setAuthToken("");
     setStudentToken("");
@@ -2002,6 +2116,7 @@ export default function App() {
       <main className="app">
         <header>
           <strong>Admin Testing Mode</strong>
+          <span>{adminRole === "super_admin" ? "Super Admin" : "Regular Admin"}</span>
           <span>No timer</span>
           <span>Camera not required</span>
 
@@ -2012,6 +2127,65 @@ export default function App() {
             Logout
           </button>
         </header>
+
+        {adminRole === "super_admin" && (
+          <section className="panel admin-section" style={{ margin: 12 }}>
+            <div className="toolbar" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <div>
+                <h2 style={{ marginBottom: 4 }}>Manage Administrators</h2>
+                <p style={{ marginTop: 0 }}>Only Super Admins can create, edit, activate, deactivate or delete administrator accounts.</p>
+              </div>
+              <button type="button" className="secondary" onClick={() => void loadManagedAdmins()} disabled={adminListLoading}>
+                {adminListLoading ? "Refreshing..." : "Refresh List"}
+              </button>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(220px,1fr))", gap: 10, marginBottom: 12 }}>
+              <label>Display Name
+                <input value={adminFormName} onChange={e => setAdminFormName(e.target.value)} placeholder="Administrator name" style={{ display: "block", width: "100%", padding: 9, marginTop: 5 }} />
+              </label>
+              <label>Email Address
+                <input type="email" value={adminFormEmail} onChange={e => setAdminFormEmail(e.target.value)} placeholder="name@example.com" style={{ display: "block", width: "100%", padding: 9, marginTop: 5 }} />
+              </label>
+              <label>{adminFormId ? "New Password (optional)" : "Password (minimum 8 characters)"}
+                <input type="password" value={adminFormPassword} onChange={e => setAdminFormPassword(e.target.value)} placeholder={adminFormId ? "Leave blank to keep current password" : "Set initial password"} style={{ display: "block", width: "100%", padding: 9, marginTop: 5 }} />
+              </label>
+              <label>Administrator Role
+                <select value={adminFormRole} onChange={e => setAdminFormRole(e.target.value as "super_admin" | "admin")} style={{ display: "block", width: "100%", padding: 9, marginTop: 5 }}>
+                  <option value="admin">Regular Admin</option>
+                  <option value="super_admin">Super Admin</option>
+                </select>
+              </label>
+            </div>
+            <div className="toolbar" style={{ gap: 8, marginBottom: 14 }}>
+              <button type="button" disabled={adminSaving} onClick={() => void saveManagedAdmin()}>{adminSaving ? "Saving..." : adminFormId ? "Update Administrator" : "Add Administrator"}</button>
+              {adminFormId && <button type="button" className="secondary" onClick={resetAdminForm}>Cancel Edit</button>}
+            </div>
+
+            {adminListLoading ? <p>Loading administrator accounts...</p> : managedAdmins.length === 0 ? <p>No administrator accounts found.</p> : (
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                  <thead><tr><th style={{ textAlign: "left", padding: 8 }}>Name</th><th style={{ textAlign: "left", padding: 8 }}>Email</th><th style={{ textAlign: "left", padding: 8 }}>Role</th><th style={{ textAlign: "left", padding: 8 }}>Status</th><th style={{ textAlign: "left", padding: 8 }}>Actions</th></tr></thead>
+                  <tbody>{managedAdmins.map(admin => (
+                    <tr key={admin.id}>
+                      <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{admin.displayName}</td>
+                      <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{admin.email}</td>
+                      <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{admin.role === "super_admin" ? "Super Admin" : "Regular Admin"}</td>
+                      <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{admin.isActive ? "Active" : "Inactive"}</td>
+                      <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>
+                        <div className="toolbar" style={{ gap: 6, flexWrap: "wrap" }}>
+                          <button type="button" className="secondary" onClick={() => beginAdminEdit(admin)}>Edit</button>
+                          <button type="button" className="secondary" onClick={() => void changeManagedAdminStatus(admin)}>{admin.isActive ? "Deactivate" : "Activate"}</button>
+                          <button type="button" onClick={() => void deleteManagedAdmin(admin)} style={{ background: "#dc2626" }}>Delete</button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
 
         <section className="panel admin-section admin-create-exam" style={{ margin: 12 }}>
           <h2>Create Examination</h2>

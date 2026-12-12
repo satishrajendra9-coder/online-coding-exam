@@ -16,6 +16,7 @@ import {
   requireStudent,
   requireStudentSession,
   requireAdmin,
+  requireSuperAdmin,
   AuthRequest
 } from "./auth.js";
 import { execute } from "./judge0.js";
@@ -1603,7 +1604,7 @@ app.post("/api/admin/login", async (req, res) => {
   }
 
   const result = await pool.query(
-    `SELECT id,email,password_hash,display_name
+    `SELECT id,email,password_hash,display_name,role,is_active
      FROM admins
      WHERE lower(email)=lower($1)`,
     [parsed.data.email]
@@ -1611,25 +1612,178 @@ app.post("/api/admin/login", async (req, res) => {
 
   if (
     !result.rowCount ||
-    !(await bcrypt.compare(
-      parsed.data.password,
-      result.rows[0].password_hash
-    ))
+    result.rows[0].is_active !== true ||
+    !(await bcrypt.compare(parsed.data.password, result.rows[0].password_hash))
   ) {
     return res.status(401).json({
-      error: "Invalid administrator credentials."
+      error: "Invalid administrator credentials or inactive account."
     });
   }
 
   const admin = result.rows[0];
-
   return res.json({
     token: signAdmin(admin.id, admin.email),
     admin: {
+      id: admin.id,
       email: admin.email,
-      displayName: admin.display_name
+      displayName: admin.display_name,
+      role: admin.role
     }
   });
+});
+
+
+
+
+// --------------------------------------------------
+// CURRENT ADMINISTRATOR PROFILE
+// --------------------------------------------------
+app.get("/api/admin/me", requireAdmin, async (req: AuthRequest, res) => {
+  const result = await pool.query(
+    `SELECT id,email,display_name,role,is_active
+     FROM admins WHERE id=$1 LIMIT 1`,
+    [req.auth.adminId]
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Administrator account not found." });
+  const admin = result.rows[0];
+  return res.json({ admin: {
+    id: admin.id, email: admin.email, displayName: admin.display_name,
+    role: admin.role, isActive: admin.is_active
+  }});
+});
+
+// --------------------------------------------------
+// SUPER-ADMIN-ONLY ADMINISTRATOR MANAGEMENT
+// --------------------------------------------------
+app.get("/api/admin/admins", requireAdmin, requireSuperAdmin, async (_req, res) => {
+  const result = await pool.query(
+    `SELECT id,email,display_name,role,is_active,created_at,updated_at
+     FROM admins ORDER BY created_at ASC, lower(email) ASC`
+  );
+  return res.json({ admins: result.rows.map((a: any) => ({
+    id: a.id, email: a.email, displayName: a.display_name, role: a.role,
+    isActive: a.is_active, createdAt: a.created_at, updatedAt: a.updated_at
+  })) });
+});
+
+app.post("/api/admin/admins", requireAdmin, requireSuperAdmin, async (req, res) => {
+  const parsed = z.object({
+    email: z.string().trim().email().max(254),
+    displayName: z.string().trim().min(2).max(150),
+    password: z.string().min(8).max(200),
+    role: z.enum(["admin", "super_admin"]).default("admin")
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Enter a valid name, email, password (at least 8 characters) and role." });
+
+  try {
+    const passwordHash = await bcrypt.hash(parsed.data.password, 12);
+    const result = await pool.query(
+      `INSERT INTO admins(email,password_hash,display_name,role,is_active,updated_at)
+       VALUES(lower($1),$2,$3,$4,TRUE,now())
+       RETURNING id,email,display_name,role,is_active,created_at`,
+      [parsed.data.email, passwordHash, parsed.data.displayName, parsed.data.role]
+    );
+    const a = result.rows[0];
+    return res.status(201).json({ admin: {
+      id: a.id, email: a.email, displayName: a.display_name, role: a.role,
+      isActive: a.is_active, createdAt: a.created_at
+    }});
+  } catch (error: any) {
+    if (error?.code === "23505") return res.status(409).json({ error: "An administrator with this email already exists." });
+    console.error("Administrator creation failed:", error);
+    return res.status(500).json({ error: "Could not create administrator." });
+  }
+});
+
+app.put("/api/admin/admins/:adminId", requireAdmin, requireSuperAdmin, async (req, res) => {
+  const adminId = req.params.adminId;
+  if (typeof adminId !== "string" || !z.string().uuid().safeParse(adminId).success) {
+    return res.status(400).json({ error: "Invalid administrator ID." });
+  }
+  const parsed = z.object({
+    email: z.string().trim().email().max(254),
+    displayName: z.string().trim().min(2).max(150),
+    role: z.enum(["admin", "super_admin"]),
+    password: z.string().min(8).max(200).optional().or(z.literal(""))
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Enter valid administrator details." });
+
+  const client = await pool.connect();
+  let tx = false;
+  try {
+    await client.query("BEGIN"); tx = true;
+    await client.query("SELECT pg_advisory_xact_lock(726194205)");
+    const current = await client.query("SELECT id,role,is_active FROM admins WHERE id=$1 FOR UPDATE", [adminId]);
+    if (!current.rowCount) { await client.query("ROLLBACK"); tx=false; return res.status(404).json({ error: "Administrator not found." }); }
+    const target = current.rows[0];
+    if (target.role === "super_admin" && target.is_active && parsed.data.role !== "super_admin") {
+      const count = await client.query("SELECT COUNT(*)::int AS count FROM admins WHERE role='super_admin' AND is_active=TRUE");
+      if (Number(count.rows[0].count) <= 1) { await client.query("ROLLBACK"); tx=false; return res.status(409).json({ error: "The last active Super Admin cannot be demoted." }); }
+    }
+    const passwordHash = parsed.data.password ? await bcrypt.hash(parsed.data.password, 12) : null;
+    const updated = await client.query(
+      `UPDATE admins SET email=lower($2),display_name=$3,role=$4,
+         password_hash=COALESCE($5,password_hash),updated_at=now()
+       WHERE id=$1 RETURNING id,email,display_name,role,is_active,created_at,updated_at`,
+      [adminId, parsed.data.email, parsed.data.displayName, parsed.data.role, passwordHash]
+    );
+    await client.query("COMMIT"); tx=false;
+    const a=updated.rows[0];
+    return res.json({ admin: { id:a.id,email:a.email,displayName:a.display_name,role:a.role,isActive:a.is_active,createdAt:a.created_at,updatedAt:a.updated_at } });
+  } catch (error:any) {
+    if(tx) await client.query("ROLLBACK").catch(()=>undefined);
+    if(error?.code === "23505") return res.status(409).json({ error: "An administrator with this email already exists." });
+    console.error("Administrator update failed:",error);
+    return res.status(500).json({ error:"Could not update administrator." });
+  } finally { client.release(); }
+});
+
+app.patch("/api/admin/admins/:adminId/status", requireAdmin, requireSuperAdmin, async (req: AuthRequest, res) => {
+  const adminId=req.params.adminId;
+  if(typeof adminId !== "string" || !z.string().uuid().safeParse(adminId).success) return res.status(400).json({error:"Invalid administrator ID."});
+  const parsed=z.object({isActive:z.boolean()}).safeParse(req.body);
+  if(!parsed.success) return res.status(400).json({error:"Provide a valid active status."});
+  if(adminId===req.auth.adminId && parsed.data.isActive===false) return res.status(409).json({error:"You cannot deactivate the administrator account currently in use."});
+  const client=await pool.connect(); let tx=false;
+  try {
+    await client.query("BEGIN"); tx=true;
+    await client.query("SELECT pg_advisory_xact_lock(726194205)");
+    const current=await client.query("SELECT id,role,is_active FROM admins WHERE id=$1 FOR UPDATE",[adminId]);
+    if(!current.rowCount){await client.query("ROLLBACK");tx=false;return res.status(404).json({error:"Administrator not found."});}
+    const a=current.rows[0];
+    if(a.role === "super_admin" && a.is_active && !parsed.data.isActive){
+      const count=await client.query("SELECT COUNT(*)::int AS count FROM admins WHERE role='super_admin' AND is_active=TRUE");
+      if(Number(count.rows[0].count)<=1){await client.query("ROLLBACK");tx=false;return res.status(409).json({error:"The last active Super Admin cannot be deactivated."});}
+    }
+    const updated=await client.query("UPDATE admins SET is_active=$2,updated_at=now() WHERE id=$1 RETURNING id,email,display_name,role,is_active",[adminId,parsed.data.isActive]);
+    await client.query("COMMIT");tx=false;
+    const row=updated.rows[0];
+    return res.json({admin:{id:row.id,email:row.email,displayName:row.display_name,role:row.role,isActive:row.is_active}});
+  }catch(error){if(tx)await client.query("ROLLBACK").catch(()=>undefined);console.error("Administrator status update failed:",error);return res.status(500).json({error:"Could not update administrator status."});}
+  finally{client.release();}
+});
+
+app.delete("/api/admin/admins/:adminId", requireAdmin, requireSuperAdmin, async (req: AuthRequest, res) => {
+  const adminId=req.params.adminId;
+  if(typeof adminId !== "string" || !z.string().uuid().safeParse(adminId).success) return res.status(400).json({error:"Invalid administrator ID."});
+  if(adminId===req.auth.adminId) return res.status(409).json({error:"You cannot delete the administrator account currently in use."});
+  const client=await pool.connect();let tx=false;
+  try{
+    await client.query("BEGIN");tx=true;
+    await client.query("SELECT pg_advisory_xact_lock(726194205)");
+    const current=await client.query("SELECT id,role,is_active FROM admins WHERE id=$1 FOR UPDATE",[adminId]);
+    if(!current.rowCount){await client.query("ROLLBACK");tx=false;return res.status(404).json({error:"Administrator not found."});}
+    const a=current.rows[0];
+    if(a.role==="super_admin"&&a.is_active){
+      const count=await client.query("SELECT COUNT(*)::int AS count FROM admins WHERE role='super_admin' AND is_active=TRUE");
+      if(Number(count.rows[0].count)<=1){await client.query("ROLLBACK");tx=false;return res.status(409).json({error:"The last active Super Admin cannot be deleted."});}
+    }
+    await client.query("DELETE FROM admin_test_drafts WHERE admin_id=$1",[adminId]);
+    await client.query("DELETE FROM admins WHERE id=$1",[adminId]);
+    await client.query("COMMIT");tx=false;
+    return res.json({deleted:true,message:"Administrator deleted successfully."});
+  }catch(error){if(tx)await client.query("ROLLBACK").catch(()=>undefined);console.error("Administrator deletion failed:",error);return res.status(409).json({error:"Could not delete administrator. The account may still be referenced by other records."});}
+  finally{client.release();}
 });
 
 
@@ -2542,6 +2696,27 @@ app.post(
 async function startServer() {
   // Additive migrations: preserve existing student and examination records.
   await pool.query(`
+    ALTER TABLE admins
+      ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'admin',
+      ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid='admins'::regclass AND conname='admins_role_check'
+      ) THEN
+        ALTER TABLE admins ADD CONSTRAINT admins_role_check
+          CHECK (role IN ('admin','super_admin'));
+      END IF;
+    END $$;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS admins_email_lower_unique
+      ON admins (lower(email));
+    CREATE INDEX IF NOT EXISTS admins_role_active_idx
+      ON admins(role,is_active);
+
     ALTER TABLE students
       ADD COLUMN IF NOT EXISTS registered_email TEXT;
 
@@ -2635,6 +2810,30 @@ async function startServer() {
     CREATE INDEX IF NOT EXISTS exam_camera_captures_session_time_idx
       ON exam_camera_captures(session_id, captured_at DESC);
   `);
+
+  // Bootstrap only the explicitly configured account. Never select or promote
+  // an arbitrary administrator. Existing active Super Admins are preserved.
+  const configuredSuperAdminEmail = String(process.env.SUPER_ADMIN_EMAIL || "").trim().toLowerCase();
+  if (!configuredSuperAdminEmail) {
+    throw new Error("SUPER_ADMIN_EMAIL must be configured before the API can start.");
+  }
+  const activeSuperAdmin = await pool.query(
+    "SELECT id FROM admins WHERE role='super_admin' AND is_active=TRUE LIMIT 1"
+  );
+  if (!activeSuperAdmin.rowCount) {
+    const configuredAdmin = await pool.query(
+      "SELECT id FROM admins WHERE lower(email)=lower($1) LIMIT 1",
+      [configuredSuperAdminEmail]
+    );
+    if (!configuredAdmin.rowCount) {
+      throw new Error(`SUPER_ADMIN_EMAIL (${configuredSuperAdminEmail}) does not match an existing administrator account.`);
+    }
+    await pool.query(
+      "UPDATE admins SET role='super_admin',is_active=TRUE,updated_at=now() WHERE id=$1",
+      [configuredAdmin.rows[0].id]
+    );
+    console.log(`Bootstrapped Super Admin: ${configuredSuperAdminEmail}`);
+  }
 
   app.listen(
     Number(process.env.PORT || 4000),
