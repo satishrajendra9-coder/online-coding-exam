@@ -478,6 +478,7 @@ app.get(
          e.starts_at,
          e.ends_at,
          e.created_at,
+         e.publish_version,
          s.id AS session_id,
          s.started_at,
          s.deadline_at,
@@ -496,6 +497,7 @@ app.get(
          FROM exam_sessions es
          WHERE es.exam_id=e.id
            AND es.student_id=$1
+           AND es.publish_version=e.publish_version
          ORDER BY es.started_at DESC
          LIMIT 1
        ) s ON TRUE
@@ -692,11 +694,13 @@ app.post(
       const existingResult = await client.query(
         `SELECT *
          FROM exam_sessions
-         WHERE exam_id=$1 AND student_id=$2
+         WHERE exam_id=$1
+           AND student_id=$2
+           AND publish_version=$3
          ORDER BY started_at DESC
          LIMIT 1
          FOR UPDATE`,
-        [examId, studentId]
+        [examId, studentId, Number(exam.publish_version || 1)]
       );
 
       let session = existingResult.rows[0];
@@ -741,6 +745,7 @@ app.post(
              login_course,
              login_passing_year,
              login_section,
+             publish_version,
              started_at,
              deadline_at
            )
@@ -752,8 +757,9 @@ app.post(
              o.course,
              o.passing_year,
              o.section,
+             $3,
              now(),
-             CASE WHEN $4::timestamptz IS NULL THEN now()+($3::integer * interval '1 second') ELSE LEAST(now()+($3::integer * interval '1 second'), $4::timestamptz) END
+             CASE WHEN $5::timestamptz IS NULL THEN now()+($4::integer * interval '1 second') ELSE LEAST(now()+($4::integer * interval '1 second'), $5::timestamptz) END
            FROM otp_challenges o
            WHERE o.roll_number=(
              SELECT roll_number FROM students WHERE id=$2
@@ -765,6 +771,7 @@ app.post(
           [
             examId,
             studentId,
+            Number(exam.publish_version || 1),
             Number(exam.duration_seconds),
             exam.ends_at
           ]
@@ -2196,9 +2203,10 @@ app.post(
 
       const updated = await pool.query(
         `UPDATE exams
-         SET is_published=TRUE
+         SET is_published=TRUE,
+             publish_version=publish_version+1
          WHERE id=$1
-         RETURNING id,title,is_published`,
+         RETURNING id,title,is_published,publish_version`,
         [examId]
       );
 
@@ -2528,11 +2536,70 @@ async function startServer() {
       ADD COLUMN IF NOT EXISTS section TEXT,
       ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'login';
 
+    ALTER TABLE exams
+      ADD COLUMN IF NOT EXISTS publish_version INTEGER NOT NULL DEFAULT 1;
+
     ALTER TABLE exam_sessions
       ADD COLUMN IF NOT EXISTS login_name TEXT,
       ADD COLUMN IF NOT EXISTS login_course TEXT,
       ADD COLUMN IF NOT EXISTS login_passing_year INTEGER,
-      ADD COLUMN IF NOT EXISTS login_section TEXT;
+      ADD COLUMN IF NOT EXISTS login_section TEXT,
+      ADD COLUMN IF NOT EXISTS publish_version INTEGER NOT NULL DEFAULT 1;
+
+    -- A student may have one separate session for each publication version.
+    -- Remove any old table-level UNIQUE constraint on (exam_id, student_id).
+    DO $$
+    DECLARE constraint_row RECORD;
+    BEGIN
+      FOR constraint_row IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid='exam_sessions'::regclass
+          AND contype='u'
+          AND (
+            SELECT array_agg(attribute.attname::text ORDER BY attribute.attname::text)
+            FROM unnest(conkey) AS key_column(attnum)
+            JOIN pg_attribute attribute
+              ON attribute.attrelid=pg_constraint.conrelid
+             AND attribute.attnum=key_column.attnum
+          ) = ARRAY['exam_id','student_id']::text[]
+      LOOP
+        EXECUTE format('ALTER TABLE exam_sessions DROP CONSTRAINT %I', constraint_row.conname);
+      END LOOP;
+    END $$;
+
+    -- Also remove an equivalent standalone unique index, if the old schema
+    -- created one instead of a table constraint.
+    DO $$
+    DECLARE index_row RECORD;
+    BEGIN
+      FOR index_row IN
+        SELECT namespace.nspname AS schema_name, index_class.relname AS index_name
+        FROM pg_index index_info
+        JOIN pg_class index_class ON index_class.oid=index_info.indexrelid
+        JOIN pg_namespace namespace ON namespace.oid=index_class.relnamespace
+        WHERE index_info.indrelid='exam_sessions'::regclass
+          AND index_info.indisunique
+          AND NOT index_info.indisprimary
+          AND NOT EXISTS (
+            SELECT 1 FROM pg_constraint attached_constraint
+            WHERE attached_constraint.conindid=index_info.indexrelid
+          )
+          AND (
+            SELECT array_agg(attribute.attname::text ORDER BY attribute.attname::text)
+            FROM unnest(index_info.indkey) WITH ORDINALITY AS key_column(attnum, ordinal)
+            JOIN pg_attribute attribute
+              ON attribute.attrelid=index_info.indrelid
+             AND attribute.attnum=key_column.attnum
+            WHERE key_column.ordinal <= index_info.indnkeyatts
+          ) = ARRAY['exam_id','student_id']::text[]
+      LOOP
+        EXECUTE format('DROP INDEX %I.%I', index_row.schema_name, index_row.index_name);
+      END LOOP;
+    END $$;
+
+    CREATE INDEX IF NOT EXISTS exam_sessions_student_exam_version_started_idx
+      ON exam_sessions(student_id, exam_id, publish_version, started_at DESC);
 
     CREATE TABLE IF NOT EXISTS exam_camera_captures (
       id BIGSERIAL PRIMARY KEY,
