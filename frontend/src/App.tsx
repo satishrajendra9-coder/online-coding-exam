@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import Editor from "@monaco-editor/react";
 import { api, setToken } from "./api";
+import { FaceLandmarker, FilesetResolver } from "@mediapipe/tasks-vision";
 
 type Sample = {
   id: string;
@@ -199,6 +200,20 @@ export default function App() {
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const cameraCaptureTimerRef = useRef<number | null>(null);
   const cameraCaptureBusyRef = useRef(false);
+  const faceLandmarkerRef = useRef<FaceLandmarker | null>(null);
+  const faceDetectionTimerRef = useRef<number | null>(null);
+  const faceAbsentSinceRef = useRef<number | null>(null);
+  const multipleFacesSinceRef = useRef<number | null>(null);
+  const lookingAwaySinceRef = useRef<number | null>(null);
+  const cameraObstructedSinceRef = useRef<number | null>(null);
+  const proctoringEventCooldownRef = useRef<Record<string, number>>({});
+  const [faceDetectionStatus, setFaceDetectionStatus] = useState("Not started");
+  const [detectedFaceCount, setDetectedFaceCount] = useState(0);
+  const [proctoringEvents, setProctoringEvents] = useState<Array<{
+    id: number; eventType: string; severity: string; details: any;
+    createdAt: string; rollNumber: string; studentName: string;
+  }>>([]);
+  const [proctoringEventsLoading, setProctoringEventsLoading] = useState(false);
 
   const [studentExams, setStudentExams] = useState<StudentExam[]>([]);
   // Keep the empty-state message hidden until the first dashboard request finishes.
@@ -721,6 +736,206 @@ export default function App() {
       video.srcObject = null;
     };
   }, [role, examStarted, submitted, token, cameraCaptureIntervalSeconds]);
+
+  // ===================================================
+  // AI CAMERA PROCTORING (FACE / HEAD / OBSTRUCTION)
+  // ===================================================
+
+  async function recordProctoringEvent(
+    eventType: string,
+    severity: "warning" | "review",
+    details: Record<string, unknown> = {}
+  ) {
+    const now = Date.now();
+    const lastSent = proctoringEventCooldownRef.current[eventType] || 0;
+    // Avoid flooding the database with repeated detections of the same event.
+    if (now - lastSent < 60000) return;
+    proctoringEventCooldownRef.current[eventType] = now;
+    try {
+      await api.post("/api/exam/proctoring-event", {
+        eventType,
+        severity,
+        details
+      });
+    } catch (error: any) {
+      console.warn("Could not save camera proctoring event:", error?.response?.data?.error || error);
+    }
+  }
+
+  useEffect(() => {
+    if (role !== "student" || !examStarted || submitted) return;
+    const video = videoRef.current;
+    if (!video) return;
+
+    let cancelled = false;
+    let landmarker: FaceLandmarker | null = null;
+    let lastDetectionAt = 0;
+
+    const detectFrame = () => {
+      if (cancelled || !landmarker || video.readyState < 2 || !video.videoWidth) return;
+      const now = Date.now();
+      if (now - lastDetectionAt < 1800) return;
+      lastDetectionAt = now;
+
+      try {
+        const result = landmarker.detectForVideo(video, now);
+        const faces = result.faceLandmarks || [];
+        const count = faces.length;
+        setDetectedFaceCount(previous => previous === count ? previous : count);
+
+        if (count === 0) {
+          if (faceAbsentSinceRef.current === null) faceAbsentSinceRef.current = now;
+          if (now - faceAbsentSinceRef.current >= 15000) {
+            void recordProctoringEvent("face_absent_15_seconds", "warning", {
+              durationSeconds: Math.round((now - faceAbsentSinceRef.current) / 1000)
+            });
+          }
+        } else {
+          faceAbsentSinceRef.current = null;
+        }
+
+        if (count > 1) {
+          if (multipleFacesSinceRef.current === null) multipleFacesSinceRef.current = now;
+          if (now - multipleFacesSinceRef.current >= 3000) {
+            void recordProctoringEvent("multiple_faces_detected", "review", { faceCount: count });
+          }
+        } else {
+          multipleFacesSinceRef.current = null;
+        }
+
+        // Approximate horizontal head direction from nose position relative to
+        // the eye corners. This is a coarse alert, not a reliable gaze tracker.
+        if (count === 1) {
+          const points = faces[0];
+          const nose = points[1];
+          const leftEye = points[33];
+          const rightEye = points[263];
+          if (nose && leftEye && rightEye) {
+            const eyeWidth = Math.abs(rightEye.x - leftEye.x);
+            const noseRatio = eyeWidth > 0 ? (nose.x - Math.min(leftEye.x, rightEye.x)) / eyeWidth : 0.5;
+            const eyeLineY = (leftEye.y + rightEye.y) / 2;
+            const pitchRatio = eyeWidth > 0 ? (nose.y - eyeLineY) / eyeWidth : 0.55;
+            let headDirection = "";
+            if (noseRatio < 0.34) headDirection = "left";
+            else if (noseRatio > 0.66) headDirection = "right";
+            else if (pitchRatio > 0.82) headDirection = "down";
+            else if (pitchRatio < 0.30) headDirection = "up";
+            if (headDirection) {
+              if (lookingAwaySinceRef.current === null) lookingAwaySinceRef.current = now;
+              if (now - lookingAwaySinceRef.current >= 10000) {
+                void recordProctoringEvent("head_direction_away_10_seconds", "warning", {
+                  direction: headDirection,
+                  durationSeconds: Math.round((now - lookingAwaySinceRef.current) / 1000)
+                });
+              }
+            } else {
+              lookingAwaySinceRef.current = null;
+            }
+          }
+        } else {
+          lookingAwaySinceRef.current = null;
+        }
+
+        // Conservative black/near-black frame check. A dark room can also
+        // trigger it, so this is logged as a warning for human review only.
+        if (count === 0 && video.videoWidth && video.videoHeight) {
+          const canvas = document.createElement("canvas");
+          canvas.width = 24;
+          canvas.height = 18;
+          const context = canvas.getContext("2d", { willReadFrequently: true });
+          if (context) {
+            context.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+            let total = 0;
+            let totalSquared = 0;
+            const samples = pixels.length / 4;
+            for (let i = 0; i < pixels.length; i += 4) {
+              const luminance = 0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2];
+              total += luminance;
+              totalSquared += luminance * luminance;
+            }
+            const average = total / samples;
+            const variance = Math.max(0, totalSquared / samples - average * average);
+            if (average < 8 && variance < 5) {
+              if (cameraObstructedSinceRef.current === null) cameraObstructedSinceRef.current = now;
+              if (now - cameraObstructedSinceRef.current >= 10000) {
+                void recordProctoringEvent("camera_obstruction_suspected", "warning", {
+                  averageBrightness: Number(average.toFixed(2)),
+                  frameVariance: Number(variance.toFixed(2))
+                });
+              }
+            } else {
+              cameraObstructedSinceRef.current = null;
+            }
+          }
+        } else if (count > 0) {
+          cameraObstructedSinceRef.current = null;
+        }
+      } catch (error) {
+        console.warn("Face detection frame failed:", error);
+      }
+    };
+
+    const initializeDetector = async () => {
+      setFaceDetectionStatus("Loading face detection model...");
+      try {
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+        );
+        const options = {
+          baseOptions: {
+            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+            delegate: "GPU" as const
+          },
+          runningMode: "VIDEO" as const,
+          numFaces: 3,
+          outputFaceBlendshapes: false,
+          outputFacialTransformationMatrixes: false
+        };
+        try {
+          landmarker = await FaceLandmarker.createFromOptions(vision, options);
+        } catch {
+          // CPU fallback for devices/browsers without a supported GPU delegate.
+          landmarker = await FaceLandmarker.createFromOptions(vision, {
+            ...options,
+            baseOptions: { modelAssetPath: options.baseOptions.modelAssetPath, delegate: "CPU" }
+          });
+        }
+        if (cancelled) {
+          landmarker.close();
+          landmarker = null;
+          return;
+        }
+        faceLandmarkerRef.current = landmarker;
+        setFaceDetectionStatus("Active");
+        faceDetectionTimerRef.current = window.setInterval(detectFrame, 500);
+      } catch (error) {
+        console.error("Could not initialize MediaPipe face detection:", error);
+        setFaceDetectionStatus("Unavailable");
+        void recordProctoringEvent("face_detection_unavailable", "warning", {
+          reason: "The browser could not load the face detection model."
+        });
+      }
+    };
+
+    void initializeDetector();
+    return () => {
+      cancelled = true;
+      if (faceDetectionTimerRef.current !== null) {
+        window.clearInterval(faceDetectionTimerRef.current);
+        faceDetectionTimerRef.current = null;
+      }
+      if (faceLandmarkerRef.current === landmarker) faceLandmarkerRef.current = null;
+      landmarker?.close();
+      landmarker = null;
+      faceAbsentSinceRef.current = null;
+      multipleFacesSinceRef.current = null;
+      lookingAwaySinceRef.current = null;
+      cameraObstructedSinceRef.current = null;
+      setDetectedFaceCount(0);
+      setFaceDetectionStatus("Not started");
+    };
+  }, [role, examStarted, submitted, token]);
 
   // ===================================================
   // LOAD A PREVIOUSLY SUBMITTED RESULT
@@ -1310,6 +1525,27 @@ export default function App() {
       );
     } finally {
       setPublishingExam(false);
+    }
+  }
+
+  // ===================================================
+  // ADMIN CAMERA PROCTORING EVENT REVIEW
+  // ===================================================
+
+  async function loadProctoringEvents(examId = reportExamId || adminExamId) {
+    if (!examId) {
+      setMessage("Select an examination to review camera proctoring events.");
+      return;
+    }
+    setProctoringEventsLoading(true);
+    try {
+      const response = await api.get(`/api/admin/exams/${examId}/proctoring-events`);
+      setProctoringEvents(response.data.events || []);
+      setMessage(`Loaded ${response.data.events?.length || 0} camera proctoring events.`);
+    } catch (error: any) {
+      setMessage(error.response?.data?.error || "Could not load camera proctoring events.");
+    } finally {
+      setProctoringEventsLoading(false);
     }
   }
 
@@ -2380,6 +2616,35 @@ export default function App() {
           </div>
         </section>
 
+        <section className="panel admin-section admin-proctoring-events" style={{ margin: 12 }}>
+          <h2>Camera Proctoring Review</h2>
+          <p>Review face absence, multiple-face, head-direction and camera-obstruction alerts. These alerts are evidence for review, not automatic proof of malpractice.</p>
+          <div className="toolbar" style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+            <button type="button" disabled={!(reportExamId || adminExamId) || proctoringEventsLoading} onClick={() => void loadProctoringEvents()}>
+              {proctoringEventsLoading ? "Loading Events..." : "Load Camera Events for Selected Examination"}
+            </button>
+          </div>
+          {proctoringEvents.length > 0 ? (
+            <div style={{ overflowX: "auto", marginTop: 12 }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead><tr><th align="left">Time</th><th align="left">Student</th><th align="left">Roll Number</th><th align="left">Event</th><th align="left">Severity</th><th align="left">Details</th></tr></thead>
+                <tbody>{proctoringEvents.map(event => (
+                  <tr key={event.id}>
+                    <td style={{ padding: 8, borderTop: "1px solid #ddd", whiteSpace: "nowrap" }}>{new Date(event.createdAt).toLocaleString()}</td>
+                    <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{event.studentName || "Unknown"}</td>
+                    <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{event.rollNumber || "—"}</td>
+                    <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{event.eventType.replaceAll("_", " ")}</td>
+                    <td style={{ padding: 8, borderTop: "1px solid #ddd" }}>{event.severity}</td>
+                    <td style={{ padding: 8, borderTop: "1px solid #ddd", maxWidth: 280, overflowWrap: "anywhere" }}>{JSON.stringify(event.details || {})}</td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          ) : (
+            <p style={{ marginTop: 10 }}>No camera events loaded. Select an examination above and load its events.</p>
+          )}
+        </section>
+
         <section className="panel admin-section admin-code-testing" style={{ margin: 12 }}>
           <hr style={{ margin: "18px 0" }} />
 
@@ -2771,6 +3036,9 @@ export default function App() {
         <span>Time remaining: {fmt(remaining)}</span>
         <span style={{ color: cameraReady ? "#15803d" : "#b91c1c", fontWeight: 700 }}>
           {cameraReady ? "Camera proctoring active" : "Camera disconnected"}
+        </span>
+        <span style={{ color: faceDetectionStatus === "Active" ? "#15803d" : "#b45309", fontWeight: 600 }}>
+          Face AI: {faceDetectionStatus} {faceDetectionStatus === "Active" ? `(${detectedFaceCount} face${detectedFaceCount === 1 ? "" : "s"})` : ""}
         </span>
         <video
           ref={videoRef}

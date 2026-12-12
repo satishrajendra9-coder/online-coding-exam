@@ -1385,6 +1385,67 @@ app.post(
 
 
 // ==================================================
+// CAMERA-BASED AI PROCTORING EVENTS
+// These alerts are stored separately from violation-limit events. A face or
+// head-direction alert therefore never auto-submits an examination.
+// ==================================================
+
+app.post(
+  "/api/exam/proctoring-event",
+  requireStudentSession,
+  async (req: AuthRequest, res) => {
+    const parsed = z.object({
+      eventType: z.enum([
+        "face_absent_15_seconds",
+        "multiple_faces_detected",
+        "head_direction_away_10_seconds",
+        "camera_obstruction_suspected",
+        "face_detection_unavailable"
+      ]),
+      severity: z.enum(["warning", "review"]),
+      details: z.record(z.any()).optional()
+    }).safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid camera proctoring event." });
+    }
+
+    const details = parsed.data.details || {};
+    if (JSON.stringify(details).length > 2000) {
+      return res.status(400).json({ error: "Camera event details are too large." });
+    }
+
+    const session = await pool.query(
+      `SELECT id,status,deadline_at FROM exam_sessions
+       WHERE id=$1 AND student_id=$2 LIMIT 1`,
+      [req.auth.sessionId, req.auth.studentId]
+    );
+    if (!session.rowCount || session.rows[0].status !== "active" ||
+        new Date(session.rows[0].deadline_at).getTime() <= Date.now()) {
+      return res.status(403).json({ error: "Active examination session not found." });
+    }
+
+    // Deduplicate identical event types within a short period on the server too.
+    const recent = await pool.query(
+      `SELECT id FROM exam_proctoring_events
+       WHERE session_id=$1 AND event_type=$2
+         AND created_at > now() - interval '50 seconds'
+       LIMIT 1`,
+      [req.auth.sessionId, parsed.data.eventType]
+    );
+    if (recent.rowCount) return res.json({ stored: false, duplicate: true });
+
+    await pool.query(
+      `INSERT INTO exam_proctoring_events(session_id,event_type,severity,details)
+       VALUES($1,$2,$3,$4::jsonb)`,
+      [req.auth.sessionId, parsed.data.eventType, parsed.data.severity, JSON.stringify(details)]
+    );
+    return res.status(201).json({ stored: true });
+  }
+);
+
+
+// ==================================================
 // STUDENT RESULTS FOR CURRENT EXAMINATION
 // ==================================================
 
@@ -1784,6 +1845,36 @@ app.delete("/api/admin/admins/:adminId", requireAdmin, requireSuperAdmin, async 
     return res.json({deleted:true,message:"Administrator deleted successfully."});
   }catch(error){if(tx)await client.query("ROLLBACK").catch(()=>undefined);console.error("Administrator deletion failed:",error);return res.status(409).json({error:"Could not delete administrator. The account may still be referenced by other records."});}
   finally{client.release();}
+});
+
+
+// --------------------------------------------------
+// ADMIN REVIEW: CAMERA PROCTORING EVENTS FOR AN EXAM
+// --------------------------------------------------
+app.get("/api/admin/exams/:examId/proctoring-events", requireAdmin, async (req, res) => {
+  const examId = req.params.examId;
+  if (typeof examId !== "string" || !z.string().uuid().safeParse(examId).success) {
+    return res.status(400).json({ error: "Invalid examination ID." });
+  }
+  const exam = await pool.query("SELECT id FROM exams WHERE id=$1 LIMIT 1", [examId]);
+  if (!exam.rowCount) return res.status(404).json({ error: "Examination not found." });
+
+  const result = await pool.query(
+    `SELECT pe.id,pe.event_type,pe.severity,pe.details,pe.created_at,
+            st.roll_number,st.full_name AS student_name
+     FROM exam_proctoring_events pe
+     JOIN exam_sessions es ON es.id=pe.session_id
+     JOIN students st ON st.id=es.student_id
+     WHERE es.exam_id=$1
+     ORDER BY pe.created_at DESC
+     LIMIT 2000`,
+    [examId]
+  );
+  return res.json({ events: result.rows.map((row: any) => ({
+    id: Number(row.id), eventType: row.event_type, severity: row.severity,
+    details: row.details, createdAt: row.created_at,
+    rollNumber: row.roll_number, studentName: row.student_name
+  })) });
 });
 
 
@@ -2809,6 +2900,18 @@ async function startServer() {
 
     CREATE INDEX IF NOT EXISTS exam_camera_captures_session_time_idx
       ON exam_camera_captures(session_id, captured_at DESC);
+
+    CREATE TABLE IF NOT EXISTS exam_proctoring_events (
+      id BIGSERIAL PRIMARY KEY,
+      session_id UUID NOT NULL REFERENCES exam_sessions(id) ON DELETE CASCADE,
+      event_type TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'warning' CHECK (severity IN ('warning','review')),
+      details JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+
+    CREATE INDEX IF NOT EXISTS exam_proctoring_events_session_time_idx
+      ON exam_proctoring_events(session_id, created_at DESC);
   `);
 
   // Bootstrap only the explicitly configured account. Never select or promote
