@@ -1618,7 +1618,7 @@ export default function App() {
                 setMessage("");
               }}
             >
-              Admin Testing
+              Admin Login
             </button>
           </div>
 
