@@ -474,12 +474,37 @@ export default function App() {
   // ===================================================
 
   async function startStudentExam(exam: StudentExam) {
-    let requestedStream: MediaStream | null = null;
-
     try {
-      // Request fullscreen immediately from the Start/Resume button click.
-      // Browsers require a fresh user gesture; do this before modal dialogs
-      // and before awaiting camera permission.
+      // Step 1: Ask for camera permission on the first click. Browser camera
+      // permission prompts can interrupt fullscreen activation, so do not try
+      // to enter fullscreen in the same click that opens this prompt.
+      const existingStream = cameraStreamRef.current;
+      const cameraTrack = existingStream?.getVideoTracks()[0];
+
+      if (!existingStream || !cameraTrack || cameraTrack.readyState !== "live") {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error("This browser does not support camera access. Use an updated browser over HTTPS.");
+        }
+
+        setMessage("Please allow camera access. After the camera is enabled, click the examination button once more to enter fullscreen and start.");
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: "user",
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 10, max: 15 }
+          },
+          audio: false
+        });
+
+        cameraStreamRef.current = stream;
+        setCameraReady(true);
+        setMessage("Camera access granted. Now click the examination button again to enter fullscreen and start the test.");
+        return;
+      }
+
+      // Step 2: This is a separate, fresh button click after camera permission
+      // has been granted. Request fullscreen before any await/API operation.
       if (!document.fullscreenElement) {
         if (!document.documentElement.requestFullscreen) {
           throw new Error("Fullscreen is not supported by this browser.");
@@ -488,39 +513,10 @@ export default function App() {
       }
 
       if (!document.fullscreenElement) {
-        throw new Error("Fullscreen could not be enabled. Please click Start/Resume again and allow fullscreen.");
+        throw new Error("Fullscreen was not enabled. Please click the examination button again and allow fullscreen.");
       }
 
-      const consent = window.confirm(
-        `Camera proctoring is required for "${exam.title}". Your camera will remain active during the examination, and still images will be saved in the examination database at the scheduled capture interval. Audio is not recorded. Continue?`
-      );
-      if (!consent) {
-        if (document.fullscreenElement) {
-          await document.exitFullscreen().catch(() => {});
-        }
-        return;
-      }
-
-      if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error("This browser does not support camera access. Use an updated browser over HTTPS.");
-      }
-
-      requestedStream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: "user",
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-          frameRate: { ideal: 10, max: 15 }
-        },
-        audio: false
-      });
-      cameraStreamRef.current = requestedStream;
-      setCameraReady(true);
-
-      // Do not create an exam session unless fullscreen is still active.
-      if (!document.fullscreenElement) {
-        throw new Error("Fullscreen was exited before the examination could start. Please click Start/Resume again.");
-      }
+      setMessage("Starting examination...");
 
       const started = await api.post(
         `/api/student/exams/${exam.id}/start`,
@@ -550,17 +546,19 @@ export default function App() {
       setMessage(`Examination started. Camera proctoring is active; snapshots are saved every ${Math.max(10, Number(started.data.captureIntervalSeconds || 30))} seconds.`);
 
     } catch (e: any) {
-      requestedStream?.getTracks().forEach(track => track.stop());
-      cameraStreamRef.current = null;
-      setCameraReady(false);
       setExamStarted(false);
-
       setMessage(
         e.response?.data?.error || e.message ||
-        "Could not start examination. Camera permission and fullscreen access are required."
+        "Could not start examination. Please allow camera access and fullscreen."
       );
 
-      if (document.fullscreenElement) {
+      // Keep an already-authorized camera stream so the student can retry
+      // the fullscreen/start click without being asked for camera permission again.
+      if (!cameraStreamRef.current) {
+        setCameraReady(false);
+      }
+
+      if (document.fullscreenElement && !examStarted) {
         await document.exitFullscreen().catch(() => {});
       }
     }
@@ -1715,7 +1713,9 @@ export default function App() {
             onClick={() => void startStudentExam(exam)}
             style={{ backgroundColor: "#16a34a", color: "#ffffff", border: "1px solid #15803d", borderRadius: 8, padding: "10px 18px", fontWeight: 600, cursor: "pointer" }}
           >
-            {exam.status === "In Progress" ? "Resume Examination" : "Start Examination"}
+            {cameraReady
+              ? (exam.status === "In Progress" ? "Continue to Fullscreen & Resume" : "Continue to Fullscreen & Start")
+              : (exam.status === "In Progress" ? "Resume Examination" : "Start Examination")}
           </button>
         ) : exam.status === "Submitted" || exam.status === "Violated" ? (
           <button
