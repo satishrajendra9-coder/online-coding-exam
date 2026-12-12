@@ -1846,7 +1846,17 @@ export default function App() {
                   });
 
                 return (
-                  <section key={section.title} style={{ marginTop: 22 }}>
+                  <section
+                    key={section.title}
+                    className={`student-exam-section ${
+                      section.title === "Start / Resume Examination"
+                        ? "student-start-resume"
+                        : section.title === "Submitted Examinations"
+                          ? "student-submitted"
+                          : "student-violated"
+                    }`}
+                    style={{ marginTop: 22 }}
+                  >
                     <h2>{section.title} ({sectionExams.length})</h2>
                     {sectionExams.length === 0 ? (
                       <p>No examinations in this section.</p>

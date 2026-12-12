@@ -208,3 +208,54 @@ header button.secondary:hover:not(:disabled) { background: rgba(255,255,255,.2);
 @media (max-width: 700px) {
   .admin-section { padding: 16px; }
 }
+
+
+/* Distinct backgrounds for student examination dashboard categories */
+.student-exam-section {
+  position: relative;
+  padding: 18px 20px;
+  border: 1px solid;
+  border-left-width: 5px;
+  border-radius: 12px;
+  transition: box-shadow .18s ease;
+}
+.student-exam-section:hover {
+  box-shadow: 0 9px 22px rgba(22, 42, 78, .07);
+}
+.student-exam-section > h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.student-exam-section > h2::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  flex: 0 0 9px;
+  border-radius: 3px;
+  background: currentColor;
+}
+.student-start-resume {
+  background: #eff6ff;
+  border-color: #c7dcff;
+  border-left-color: #3978dc;
+}
+.student-start-resume > h2 { color: #1f559f; }
+.student-submitted {
+  background: #effaf3;
+  border-color: #ccebd6;
+  border-left-color: #26945a;
+}
+.student-submitted > h2 { color: #217647; }
+.student-violated {
+  background: #fff1f1;
+  border-color: #f2cccc;
+  border-left-color: #d64b55;
+}
+.student-violated > h2 { color: #a52e3a; }
+
+@media (max-width: 700px) {
+  .student-exam-section { padding: 15px; }
+}
