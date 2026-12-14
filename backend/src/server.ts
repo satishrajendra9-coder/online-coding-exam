@@ -1415,32 +1415,128 @@ app.post(
       return res.status(400).json({ error: "Camera event details are too large." });
     }
 
-    const session = await pool.query(
-      `SELECT id,status,deadline_at FROM exam_sessions
-       WHERE id=$1 AND student_id=$2 LIMIT 1`,
-      [req.auth.sessionId, req.auth.studentId]
-    );
-    if (!session.rowCount || session.rows[0].status !== "active" ||
-        new Date(session.rows[0].deadline_at).getTime() <= Date.now()) {
-      return res.status(403).json({ error: "Active examination session not found." });
+    // Only sustained face absence, multiple faces and sustained head direction
+    // alerts qualify for the repeated-alert policy. Model failures and possible
+    // camera obstruction remain review-only because they can be environmental.
+    const qualifyingEventTypes = [
+      "face_absent_15_seconds",
+      "multiple_faces_detected",
+      "head_direction_away_10_seconds"
+    ];
+    const isQualifyingEvent = qualifyingEventTypes.includes(parsed.data.eventType);
+
+    const client = await pool.connect();
+    let transactionStarted = false;
+
+    try {
+      await client.query("BEGIN");
+      transactionStarted = true;
+
+      // Lock the active session so simultaneous camera events are counted in
+      // a consistent order and cannot race the first-warning/repeat decision.
+      const session = await client.query(
+        `SELECT s.id,s.status,s.deadline_at,e.max_violations
+         FROM exam_sessions s
+         JOIN exams e ON e.id=s.exam_id
+         WHERE s.id=$1 AND s.student_id=$2
+         FOR UPDATE OF s`,
+        [req.auth.sessionId, req.auth.studentId]
+      );
+
+      if (!session.rowCount || session.rows[0].status !== "active" ||
+          new Date(session.rows[0].deadline_at).getTime() <= Date.now()) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+        return res.status(403).json({ error: "Active examination session not found." });
+      }
+
+      // Deduplicate identical event types within a short period on the server too.
+      const recent = await client.query(
+        `SELECT id FROM exam_proctoring_events
+         WHERE session_id=$1 AND event_type=$2
+           AND created_at > now() - interval '50 seconds'
+         LIMIT 1`,
+        [req.auth.sessionId, parsed.data.eventType]
+      );
+      if (recent.rowCount) {
+        await client.query("COMMIT");
+        transactionStarted = false;
+        return res.json({ stored: false, duplicate: true });
+      }
+
+      // The first qualifying AI alert is a warning. Each subsequent qualifying
+      // alert is also added to the existing violations history.
+      let priorQualifyingEvents = 0;
+      if (isQualifyingEvent) {
+        const prior = await client.query(
+          `SELECT COUNT(*)::int AS count
+           FROM exam_proctoring_events
+           WHERE session_id=$1 AND event_type = ANY($2::text[])`,
+          [req.auth.sessionId, qualifyingEventTypes]
+        );
+        priorQualifyingEvents = Number(prior.rows[0].count || 0);
+      }
+
+      await client.query(
+        `INSERT INTO exam_proctoring_events(session_id,event_type,severity,details)
+         VALUES($1,$2,$3,$4::jsonb)`,
+        [req.auth.sessionId, parsed.data.eventType, parsed.data.severity, JSON.stringify(details)]
+      );
+
+      const isViolation = isQualifyingEvent && priorQualifyingEvents >= 1;
+      let violationCount = null;
+      let maxViolations = Number(session.rows[0].max_violations);
+      let shouldSubmit = false;
+
+      if (isViolation) {
+        await client.query(
+          `INSERT INTO violations(session_id,violation_type,details)
+           VALUES($1,$2,$3::jsonb)`,
+          [
+            req.auth.sessionId,
+            `video_${parsed.data.eventType}`,
+            JSON.stringify({
+              source: "camera_ai_proctoring",
+              eventType: parsed.data.eventType,
+              details
+            })
+          ]
+        );
+
+        const count = await client.query(
+          `SELECT COUNT(*)::int AS count
+           FROM violations
+           WHERE session_id=$1`,
+          [req.auth.sessionId]
+        );
+        violationCount = Number(count.rows[0].count);
+        shouldSubmit = violationCount >= maxViolations;
+      }
+
+      await client.query("COMMIT");
+      transactionStarted = false;
+
+      return res.status(201).json({
+        stored: true,
+        isQualifyingEvent,
+        firstWarning: isQualifyingEvent && !isViolation,
+        isViolation,
+        warningOnly: !isQualifyingEvent,
+        violationCount,
+        maxViolations,
+        shouldSubmit
+      });
+    } catch (error) {
+      if (transactionStarted) {
+        try { await client.query("ROLLBACK"); } catch (rollbackError) {
+          console.error("Camera proctoring event rollback failed:", rollbackError);
+        }
+      }
+      console.error("Camera proctoring event failed:", error);
+      return res.status(500).json({ error: "Could not record the camera proctoring event." });
+    } finally {
+      client.release();
     }
-
-    // Deduplicate identical event types within a short period on the server too.
-    const recent = await pool.query(
-      `SELECT id FROM exam_proctoring_events
-       WHERE session_id=$1 AND event_type=$2
-         AND created_at > now() - interval '50 seconds'
-       LIMIT 1`,
-      [req.auth.sessionId, parsed.data.eventType]
-    );
-    if (recent.rowCount) return res.json({ stored: false, duplicate: true });
-
-    await pool.query(
-      `INSERT INTO exam_proctoring_events(session_id,event_type,severity,details)
-       VALUES($1,$2,$3,$4::jsonb)`,
-      [req.auth.sessionId, parsed.data.eventType, parsed.data.severity, JSON.stringify(details)]
-    );
-    return res.status(201).json({ stored: true });
   }
 );
 

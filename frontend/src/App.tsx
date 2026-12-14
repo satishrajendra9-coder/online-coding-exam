@@ -200,6 +200,7 @@ export default function App() {
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const cameraCaptureTimerRef = useRef<number | null>(null);
   const cameraCaptureBusyRef = useRef(false);
+  const submissionInProgressRef = useRef(false);
   const faceLandmarkerRef = useRef<FaceLandmarker | null>(null);
   const faceDetectionTimerRef = useRef<number | null>(null);
   const faceAbsentSinceRef = useRef<number | null>(null);
@@ -275,7 +276,10 @@ export default function App() {
 
       if (item.status === "In Progress") status = "In Progress";
       else if (item.status === "Completed") {
-        status = item.submissionReason === "violation_limit"
+        status = (
+          item.submissionReason === "violation_limit" ||
+          item.submissionReason === "video_proctoring_violation_limit"
+        )
           ? "Violated"
           : "Submitted";
       } else if (item.status === "Upcoming") status = "Upcoming";
@@ -621,6 +625,7 @@ export default function App() {
       setIndex(0);
       setCodes({});
       setSubmitted(false);
+      submissionInProgressRef.current = false;
       setExamStarted(true);
       setMessage(`Examination started. Camera proctoring is active; snapshots are saved every ${Math.max(10, Number(started.data.captureIntervalSeconds || 30))} seconds.`);
 
@@ -751,12 +756,36 @@ export default function App() {
     // Avoid flooding the database with repeated detections of the same event.
     if (now - lastSent < 60000) return;
     proctoringEventCooldownRef.current[eventType] = now;
+
     try {
-      await api.post("/api/exam/proctoring-event", {
+      const response = await api.post("/api/exam/proctoring-event", {
         eventType,
         severity,
         details
       });
+      const result = response.data || {};
+
+      if (result.duplicate) return;
+
+      if (result.shouldSubmit) {
+        setMessage(
+          `Video-proctoring violation limit reached (${result.violationCount}/${result.maxViolations}). Your examination is being submitted automatically.`
+        );
+        await submit("video_proctoring_violation_limit");
+        return;
+      }
+
+      if (result.isViolation) {
+        setMessage(
+          `Repeated video-proctoring alert recorded as violation (${result.violationCount}/${result.maxViolations}).`
+        );
+      } else if (result.firstWarning) {
+        setMessage(
+          "Video-proctoring warning: suspicious activity was detected. A repeated qualifying alert may count as a violation."
+        );
+      }
+      // Technical/model failures and suspected camera obstruction are logged
+      // for review only and never count toward the violation limit.
     } catch (error: any) {
       console.warn("Could not save camera proctoring event:", error?.response?.data?.error || error);
     }
@@ -1728,8 +1757,9 @@ export default function App() {
   // ===================================================
 
   async function submit(reason = "manual") {
-    if (submitted) return;
+    if (submitted || submissionInProgressRef.current) return;
 
+    submissionInProgressRef.current = true;
     setSubmitted(true);
 
     try {
@@ -1747,7 +1777,10 @@ export default function App() {
           exam.id === activeExamId
             ? {
                 ...exam,
-                status: reason === "violation_limit"
+                status: (
+                  reason === "violation_limit" ||
+                  reason === "video_proctoring_violation_limit"
+                )
                   ? "Violated"
                   : "Submitted"
               }
